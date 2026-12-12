@@ -777,7 +777,8 @@ class HttpApiTest {
         client.send(
             HttpRequest
                 .newBuilder(URI(url))
-                .timeout(Duration.ofSeconds(5))
+                // First-use route and schema generation is slower under the native-image tracing agent.
+                .timeout(Duration.ofSeconds(30))
                 .GET()
                 .build(),
             HttpResponse.BodyHandlers.ofString(),
