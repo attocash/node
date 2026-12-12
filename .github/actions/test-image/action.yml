@@ -1,0 +1,33 @@
+name: Build Node test image
+description: Build a runner-local Node image and export ATTO_TEST_NODE_IMAGE. Requires JDK 25 and Docker.
+inputs:
+  commons-path:
+    description: Optional absolute path or path relative to the workflow workspace for a local Commons checkout.
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Build and tag Node image
+      shell: bash
+      env:
+        COMMONS_PATH: ${{ inputs.commons-path }}
+      run: |
+        gradle_args=(--no-daemon :bootJar)
+        if [[ -n "$COMMONS_PATH" ]]; then
+          commons_build=$(cd "$GITHUB_WORKSPACE" && realpath -e -- "$COMMONS_PATH")
+          gradle_args+=(--include-build "$commons_build")
+        fi
+
+        cd "$GITHUB_ACTION_PATH/../../.."
+        ./gradlew "${gradle_args[@]}"
+
+        context=$(mktemp -d "$RUNNER_TEMP/atto-node-test.XXXXXXXXXX")
+        trap 'rm -rf -- "$context"' EXIT
+        cp build/libs/node.jar "$context/node.jar"
+        image="atto-node-test:${context##*.}"
+        docker build --tag "$image" --file - "$context" <<'DOCKERFILE'
+        FROM eclipse-temurin:25
+        COPY node.jar /app/node.jar
+        ENTRYPOINT ["java", "-jar", "/app/node.jar"]
+        DOCKERFILE
+        printf 'ATTO_TEST_NODE_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"

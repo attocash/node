@@ -10,6 +10,7 @@ import cash.atto.commons.AttoHash
 import cash.atto.commons.AttoHeight
 import cash.atto.commons.AttoInstant
 import cash.atto.commons.AttoNetwork
+import cash.atto.commons.AttoPrivateKey
 import cash.atto.commons.AttoPublicKey
 import cash.atto.commons.AttoReceivable
 import cash.atto.commons.AttoSendBlock
@@ -20,6 +21,10 @@ import cash.atto.commons.node.AccountSearch
 import cash.atto.commons.spring.conversion.AttoConversionsAutoConfiguration
 import cash.atto.commons.spring.schema.AttoSpringDocOpenApiAutoConfiguration
 import cash.atto.commons.toAttoVersion
+import cash.atto.commons.toJavaInstant
+import cash.atto.commons.toPublicKeyBlocking
+import cash.atto.commons.worker.AttoWorker
+import cash.atto.node.account.Account
 import cash.atto.node.account.AccountController
 import cash.atto.node.account.AccountQueries
 import cash.atto.node.account.LegacyHttpFixtures
@@ -27,14 +32,18 @@ import cash.atto.node.account.entry.AccountEntryController
 import cash.atto.node.account.entry.AccountEntryQueries
 import cash.atto.node.receivable.ReceivableController
 import cash.atto.node.receivable.ReceivableQueries
+import cash.atto.node.transaction.Transaction
 import cash.atto.node.transaction.TransactionController
 import cash.atto.node.transaction.TransactionPublicationController
 import cash.atto.node.transaction.TransactionQueries
+import cash.atto.node.transaction.TransactionRejected
+import cash.atto.node.transaction.TransactionRejectionReason
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -567,6 +576,82 @@ class HttpApiTest {
                 assertEquals(405, removed.statusCode())
                 assertEquals(405, get(client, "$baseUrl/v2/transactions").statusCode())
                 assertEquals(2, subscriptions.get())
+            }
+        }
+    }
+
+    @Test
+    fun `v2 publication can replay a stored confirmation and publishes by default`() {
+        // Given
+        val privateKey = AttoPrivateKey.generate()
+        val block =
+            AttoSendBlock(
+                network = AttoNetwork.LOCAL,
+                version = 0U.toAttoVersion(),
+                address = AttoAddress(AttoAlgorithm.V1, privateKey.toPublicKeyBlocking()),
+                height = AttoHeight(2UL),
+                balance = AttoAmount(10UL),
+                timestamp = AttoInstant.now(),
+                previous = AttoHash(ByteArray(32) { 1 }),
+                receiverAddress = AttoAddress(AttoAlgorithm.V1, AttoPublicKey(ByteArray(32) { 2 })),
+                amount = AttoAmount(3UL),
+            )
+        val confirmed =
+            runBlocking {
+                val work = AttoWorker.cpu().use { it.work(block) }
+                Transaction(block, privateKey.sign(block.hash), work, persistedAt = block.timestamp.toJavaInstant())
+            }
+        val account =
+            Account(
+                publicKey = block.address.publicKey,
+                network = block.network,
+                version = block.version,
+                algorithm = block.address.algorithm,
+                height = block.height.value.toLong(),
+                balance = block.balance,
+                lastTransactionTimestamp = block.timestamp.toJavaInstant(),
+                lastTransactionHash = block.hash,
+                representativeAlgorithm = block.address.algorithm,
+                representativePublicKey = block.address.publicKey,
+            )
+        val transaction = confirmed.toAttoTransaction()
+        val body = Json.encodeToString(transaction)
+
+        withServer { baseUrl, configuration ->
+            val publication = configuration.publication
+            val publisher = publication.messagePublisher
+            val repository = publication.repository
+            val node = publication.thisNode
+            val properties = publication.applicationProperties
+            every { properties.useXForwardedFor } returns false
+            every { node.network } returns block.network
+            every { node.publicUri } returns URI("ws://localhost:8081")
+            coEvery { repository.findById(confirmed.hash) } returns confirmed
+            every { publisher.publish(any()) } answers {
+                runBlocking {
+                    publication.process(
+                        TransactionRejected(TransactionRejectionReason.ALREADY_CONFIRMED, "Already confirmed", account, confirmed),
+                    )
+                }
+            }
+
+            HttpClient.newHttpClient().use { client ->
+                // When
+                val replay = post(client, "$baseUrl/v2/transactions?deduplicate=true", body)
+
+                // Then
+                assertEquals(200, replay.statusCode(), replay.body())
+                assertEquals(transaction, Json.decodeFromString<AttoTransaction>(replay.body().trim()))
+                verify(exactly = 0) { publisher.publish(any()) }
+
+                // When
+                val default = post(client, "$baseUrl/v2/transactions", body)
+
+                // Then
+                assertEquals(200, default.statusCode(), default.body())
+                assertEquals(transaction, Json.decodeFromString<AttoTransaction>(default.body().trim()))
+                verify(exactly = 1) { publisher.publish(any()) }
+                coVerify(exactly = 1) { repository.findById(confirmed.hash) }
             }
         }
     }
