@@ -7,7 +7,7 @@ plugins {
     kotlin("plugin.allopen") version kotlinVersion
 
     id("org.jetbrains.kotlinx.benchmark") version "0.5.0"
-    id("org.springframework.boot") version "4.1.1"
+    id("org.springframework.boot") version "4.1.2"
     id("org.graalvm.buildtools.native") version "1.1.14"
     id("org.jlleitschuh.gradle.ktlint") version "14.2.0"
 }
@@ -53,7 +53,7 @@ allOpen {
 }
 
 dependencies {
-    val commonsVersion = "8.0.0"
+    val commonsVersion = "10.0.0-SNAPSHOT"
     val cucumberVersion = "7.34.8"
     val springdocVersion = "3.1.1"
 
@@ -63,8 +63,7 @@ dependencies {
     implementation("cash.atto:commons-spring-boot-starter:$commonsVersion")
 
     implementation(platform(org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES))
-
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    implementation(platform("org.jetbrains.kotlinx:kotlinx-serialization-bom:1.12.0"))
 
     implementation("org.jetbrains.kotlinx:kotlinx-io-core:0.9.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json")
@@ -72,6 +71,7 @@ dependencies {
 
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-webflux")
+    annotationProcessor(platform(org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES))
     annotationProcessor("org.springframework.boot:spring-boot-configuration-processor")
 
     implementation("org.springdoc:springdoc-openapi-starter-webflux-ui:$springdocVersion")
