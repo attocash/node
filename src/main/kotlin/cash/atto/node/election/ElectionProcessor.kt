@@ -10,6 +10,7 @@ import cash.atto.node.account.AccountUpdated
 import cash.atto.node.network.BroadcastNetworkMessage
 import cash.atto.node.network.BroadcastStrategy
 import cash.atto.node.network.NetworkMessagePublisher
+import cash.atto.node.transaction.LedgerTransaction
 import cash.atto.node.transaction.TransactionSource
 import cash.atto.protocol.AttoTransactionPush
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -25,7 +26,6 @@ import org.springframework.context.event.EventListener
 import org.springframework.stereotype.Service
 import org.springframework.transaction.ReactiveTransactionManager
 import org.springframework.transaction.reactive.TransactionalOperator
-import org.springframework.transaction.reactive.executeAndAwait
 import java.util.concurrent.TimeUnit
 
 @Service
@@ -35,6 +35,7 @@ class ElectionProcessor(
     private val accountService: AccountService,
     private val accountRepository: AccountRepository,
     private val meterRegistry: MeterRegistry,
+    private val ledgerTransaction: LedgerTransaction,
     transactionManager: ReactiveTransactionManager,
 ) {
     private val logger = KotlinLogging.logger {}
@@ -128,7 +129,7 @@ class ElectionProcessor(
         val sample = persistenceMetrics.start()
         val transactions = batch.map { it.transaction }
         try {
-            transactionalOperator.executeAndAwait { transaction ->
+            ledgerTransaction.execute(transactionalOperator) { transaction ->
                 sample.startBody(transaction)
                 accountService.add(TransactionSource.ELECTION, transactions)
                 sample.finishBody()

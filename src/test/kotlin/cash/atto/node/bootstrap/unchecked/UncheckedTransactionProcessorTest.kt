@@ -14,6 +14,7 @@ import cash.atto.node.EventPublisher
 import cash.atto.node.account.Account
 import cash.atto.node.account.AccountRepository
 import cash.atto.node.account.AccountService
+import cash.atto.node.transaction.LedgerTransaction
 import cash.atto.node.transaction.Transaction
 import cash.atto.node.transaction.TransactionSource
 import cash.atto.node.transaction.validation.TransactionValidationManager
@@ -175,6 +176,7 @@ class UncheckedTransactionProcessorTest {
                 eventPublisher = eventPublisher,
                 uncheckedTransactionRepository = repository,
                 meterRegistry = SimpleMeterRegistry(),
+                ledgerTransaction = LedgerTransaction(mockk()),
                 transactionManager = transactionManager,
             )
         return Fixture(

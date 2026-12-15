@@ -1,0 +1,100 @@
+package cash.atto.node.transaction
+
+import cash.atto.commons.AttoHash
+import cash.atto.node.getCurrentTransaction
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import org.springframework.stereotype.Component
+import org.springframework.transaction.ReactiveTransaction
+import org.springframework.transaction.reactive.TransactionSynchronization
+import org.springframework.transaction.reactive.TransactionalOperator
+import org.springframework.transaction.reactive.executeAndAwait
+import reactor.core.publisher.Mono
+import java.util.concurrent.ConcurrentHashMap
+
+@Component
+class LedgerTransaction(
+    private val repository: TransactionRepository,
+) {
+    private val logger = KotlinLogging.logger {}
+    private val pendingHashes = ConcurrentHashMap.newKeySet<AttoHash>()
+
+    suspend fun insertAll(transactions: List<Transaction>) {
+        val batch = getCurrentTransaction()?.getResource(Batch::class.java) as? Batch
+        // Both runtime writers share this node's database. Reserve before the unique INSERT
+        // so a competing bootstrap or election cannot supply our commit proof after rollback.
+        if (batch != null) {
+            for (transaction in transactions) {
+                val hash = transaction.hash
+                check(pendingHashes.add(hash)) { "Another ledger write is resolving $hash" }
+                batch.hashes.add(hash)
+            }
+        }
+        repository.insertAll(transactions)
+    }
+
+    suspend fun <T : Any> execute(
+        operator: TransactionalOperator,
+        block: suspend (ReactiveTransaction) -> T,
+    ): T {
+        val batch = Batch()
+        var completed: T? = null
+        try {
+            return operator.executeAndAwait { transaction ->
+                if (!transaction.isNewTransaction) return@executeAndAwait block(transaction)
+                val manager = checkNotNull(getCurrentTransaction())
+                manager.bindResource(Batch::class.java, batch)
+                try {
+                    val result = block(transaction)
+                    if (batch.callbacks.isNotEmpty()) manager.registerSynchronization(batch)
+                    completed = result
+                    result
+                } finally {
+                    manager.unbindResource(Batch::class.java)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val result = completed ?: throw failure
+            val hash = batch.hashes.firstOrNull() ?: throw failure
+            // A plain INSERT succeeded for every hash. One durable row proves the entire transaction committed.
+            if (!retryRecovery { repository.findCommittedHash(hash) != null }) throw failure
+            logger.warn(failure) { "Recovered committed ledger batch containing $hash" }
+            retryRecovery { batch.publishRemaining() }
+            return result
+        } finally {
+            batch.hashes.forEach(pendingHashes::remove)
+        }
+    }
+
+    private suspend fun <T> retryRecovery(action: suspend () -> T): T {
+        var backoff = 100L
+        while (true) {
+            try {
+                return action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logger.warn(exception) { "Ledger commit recovery failed. Retrying in ${backoff}ms" }
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(60_000L)
+            }
+        }
+    }
+
+    internal class Batch : TransactionSynchronization {
+        val hashes = mutableListOf<AttoHash>()
+        val callbacks = ArrayDeque<() -> Unit>()
+
+        override fun afterCommit(): Mono<Void> = Mono.fromRunnable { publishRemaining() }
+
+        fun publishRemaining() {
+            while (callbacks.isNotEmpty()) {
+                callbacks.first().invoke()
+                callbacks.removeFirst()
+            }
+        }
+    }
+}

@@ -25,7 +25,7 @@ from publication, and a listener can publish another event before sibling listen
 | Queue/worker handoff | [DemandDrivenWorker][worker] plus the caller's owned queue | Coalesces wakeups and drains work in its coroutine. On an exception it requests another drain with backoff; the owner must retain failed work. A wakeup is not the work item. |
 | Transaction admission | [TransactionPrioritizer][transaction-prioritizer] → `TransactionReceived` | Claims the pending hash under the queue's group lock before publishing. Validation and election completion cannot precede this registration. |
 | Direct suspending call | For example, [AccountService.add][account-service] | The caller awaits the called operation. Any events it publishes still have their own dispatch boundary. |
-| After-commit publication | [EventPublisher.publishAfterCommit][event-publisher] | Registers a reactive transaction callback; publishes only after commit. The callback does not await the event consumers. |
+| After-commit publication | [EventPublisher.publishAfterCommit][event-publisher] and [LedgerTransaction][ledger-transaction] | Publishes when Spring reports a commit or the ledger confirms it after a lost acknowledgement. The callback does not await the event consumers. |
 
 Event publication is in-process. It is not a durable queue or proof that a consumer completed. An `@Order` annotation
 alone would not serialize asynchronous listener completion. Check each state owner's synchronization separately.
@@ -47,9 +47,9 @@ flowchart TB
     VALIDATE["TransactionValidationManager<br/>account snapshot + validators"]
     ELECTION["Election<br/>candidates and weighted votes"]
     PROCESSOR["ElectionProcessor<br/>pending persistence buffer"]
-    SAVEWORK["Persistence worker<br/>transactionalOperator.executeAndAwait"]
+    SAVEWORK["Persistence worker<br/>LedgerTransaction.execute"]
     ACCOUNT["AccountService.add(ELECTION)<br/>account, entries, transactions, receivables"]
-    COMMIT["Reactive transaction<br/>afterCommit callback"]
+    COMMIT["Reactive transaction<br/>commit confirmed by callback or ledger lookup"]
     COMPLETE["AccountUpdated listeners<br/>cleanup, voting, streams, weights"]
 
     REST -.->|"InboundNetworkMessage: AttoTransactionPush"| PRIORITY
@@ -91,6 +91,8 @@ flowchart TB
    The worker selects an insertion-ordered batch with distinct public keys and directly calls `AccountService.add`
    within a reactive transaction. Account updates, historical entries, transactions, and receivable changes share that
    transaction. `AccountUpdated` is registered during this work and published after commit.
+   If the transaction body succeeded but completion failed, [LedgerTransaction][ledger-transaction] checks the
+   inserted hash before the processor decides whether to retry or discard the batch.
    If a failed batch is already obsolete according to the existing account reconciliation read, the processor publishes
    `ElectionDiscarded` before removing that work. Unresolved work and failed outcome publications remain queued for retry.
 6. **Completion:** independently dispatched `AccountUpdated` listeners clear election/persistence state, update voting
@@ -153,7 +155,7 @@ listener does not mean every event changes its state. Definitions live beside th
 | `TransactionDropped` | [TransactionPrioritizer][transaction-prioritizer], on queue eviction | [TransactionPrioritizer][transaction-prioritizer], [TransactionRebroadcaster][transaction-rebroadcaster], [TransactionPublicationController][transaction-publication] |
 | `ElectionStarted` | [Election.start][election] | [VotePrioritizer][vote-prioritizer], [ElectionVoter][election-voter] |
 | `ElectionRejected` | [Election.start][election], for pending/completed heights; completion cleanup for historical candidates | [TransactionPrioritizer][transaction-prioritizer] through `TransactionFailure`, [TransactionPublicationController][transaction-publication] |
-| `ElectionDiscarded` | [ElectionProcessor][election-processor], after reconciliation observes a committed height at or beyond the candidate | [Election][election], [TransactionPrioritizer][transaction-prioritizer] through `TransactionFailure` |
+| `ElectionDiscarded` | [ElectionProcessor][election-processor], when its write failed and reconciliation observes a committed height at or beyond the candidate | [Election][election], [TransactionPrioritizer][transaction-prioritizer] through `TransactionFailure` |
 | `ElectionConsensusChanged` | [Election.process][election] | [ElectionVoter][election-voter] |
 | `ElectionConsensusReached` | [Election.process][election] | [ElectionProcessor][election-processor], [ElectionVoter][election-voter], [FinalVoteRecorder][final-votes], [VoteTimestampRecorder][vote-timestamps] |
 | `ElectionExpiring` | [Election.notifyExpiring][election], scheduled | [ElectionVoter][election-voter], [ElectionProcessor][election-processor] |
@@ -197,7 +199,8 @@ part of the account transaction merely because they consume the consensus event.
 | Transaction priority queue and queued hash membership | [TransactionQueue][transaction-queue]; existing lock per priority group | Queue admission and dequeue claims run under the same group lock, preventing a duplicate from slipping between queue removal and pending registration. The queue deduplicates hashes even when arrival metadata or work differs. Callbacks do not mutate the queue or publish events; deferred candidates leave the queue only after their dependency takes ownership. |
 | Candidates, votes, pending consensus, cached confirmed heights | [Election][election]; one coroutine mutex for keyed elections, pending markers, their per-account height index, the bounded confirmed-height cache, clear, and detached diagnostic snapshots | Consensus moves the public key/height into `pendingConsensus` while retaining its index membership. `AccountUpdated` and `ElectionDiscarded` advance the retained confirmed height and inspect only that account's indexed active/pending heights for retirement. Newer work is preserved. Exact-height competitors receive `ElectionLost`; historical candidates receive `ElectionRejected`. Expiry and clear also remove index membership. Admission rejects pending or cached completed heights. Snapshot and size queries suspend on the same mutex as transitions. The synchronous Spring info contributor, gauge callback, and CacheSupport clear boundary use localized blocking bridges. Diagnostics copy nested candidates, votes, weights, and quorum while holding the mutex; readers cannot mutate live elections. |
 | Votes awaiting an election and priority queue | [VotePrioritizer][vote-prioritizer]; mutex plus concurrent election membership | `ElectionStarted` releases buffered votes; rejection drops buffered votes; account completion and expiry remove active membership. |
-| Consensus awaiting local persistence | [ElectionProcessor][election-processor]; `bufferLock`, hash-keyed `LinkedHashMap`, one drain worker | Exact duplicates retain their insertion position. A batch stops before repeating a public key; remaining work stays queued. On persistence failure, reuse the account reconciliation read and publish `ElectionDiscarded` before removing obsolete work. Publication occurs outside the buffer lock; failure retains that work. Unresolved entries remain queued for retry. |
+| Consensus awaiting local persistence | [ElectionProcessor][election-processor] uses `bufferLock`, a hash-keyed `LinkedHashMap` and one drain worker | Exact duplicates retain their insertion position. A batch stops before repeating a public key. After commit recovery rules out a successful write, use the account reconciliation read and publish `ElectionDiscarded` before removing obsolete work. Publication occurs outside the buffer lock. Unresolved work stays queued. |
+| Uncertain ledger commit | [LedgerTransaction][ledger-transaction] owns the in-process hash reservations and each transaction's ordered callbacks | Election and bootstrap reserve inserted hashes until the outcome is known. After a successful transaction body, a locking read of one inserted hash can confirm the whole batch. A failed lookup retains the reservations and retries with backoff. Recovery resumes at the first unfinished callback with its original source and account snapshots. |
 | Final votes awaiting persistence | [VoteService][vote-service]; `bufferLock` protects the FIFO buffer and clear generation, with one drain worker | Each batch deduplicates signatures before insertion. Failed batches return ahead of newer votes for the worker's retry; cancellation propagates. Clearing advances the generation so an in-flight failure cannot restore cleared votes. Repository I/O runs outside the lock. |
 | Account and receivable caches | [AccountRepository][account-repository], [ReceivableRepository][receivable-repository]; reactive transaction resources and completion callbacks | Account cache updates after commit and evicts on rollback/unknown completion. Receivable cache replacement/removal is conditional on the pending entry's identity, preventing a late callback from restoring deleted state. These callbacks are separate from `AccountUpdated` listeners. |
 | Account stream snapshot and latest heights | [AccountController][account-controller]; registered SharedFlow subscription and one height map per collection | `onSubscription` reads the database after registration. Concurrent live emissions wait until that subscriber finishes its snapshot; the same subscription then delivers live updates. `forwardHeightBy` suppresses equal/older heights per requested address. Cancellation or a failed query detaches the subscriber. |
@@ -211,6 +214,13 @@ height. Validate it through the account snapshot, predecessor checks, and reacha
 **one public key per save batch**, which is a separate persistence constraint enforced by `AccountService.add`.
 
 ## Bootstrap intersections
+
+Both writers use the same [ledger transaction boundary][ledger-transaction] in a node process. The unique
+`INSERT` must succeed before recovery can use a hash as evidence. While the outcome is uncertain, a competing
+writer cannot insert that same hash after a rollback. A fresh `FOR SHARE` read waits for the database to finish
+the original write and still finds a committed transaction after a later block advances the account. This preserves
+the original `BOOTSTRAP` or `ELECTION` source. Recovery only resumes event publication. Cache completion callbacks
+retain their usual commit and eviction rules. The reservations and callbacks live only in this process.
 
 Bootstrap can reach the same persistence and completion owners without traversing a normal election. See
 [README: Bootstrapping / catching up](README.md#bootstrapping--catching-up) for the broader discovery overview.
@@ -295,6 +305,7 @@ calls. Keep source links to files and named methods so routine line movement doe
 [election]: src/main/kotlin/cash/atto/node/election/Election.kt
 [election-types]: src/main/kotlin/cash/atto/node/election/Election.kt
 [election-processor]: src/main/kotlin/cash/atto/node/election/ElectionProcessor.kt
+[ledger-transaction]: src/main/kotlin/cash/atto/node/transaction/LedgerTransaction.kt
 [election-voter]: src/main/kotlin/cash/atto/node/election/ElectionVoter.kt
 [final-votes]: src/main/kotlin/cash/atto/node/election/FinalVoteRecorder.kt
 [vote-timestamps]: src/main/kotlin/cash/atto/node/election/VoteTimestampRecorder.kt

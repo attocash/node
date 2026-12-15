@@ -7,6 +7,7 @@ import cash.atto.node.AttoRepository
 import kotlinx.coroutines.flow.Flow
 import org.springframework.data.r2dbc.repository.Query
 import org.springframework.data.repository.kotlin.CoroutineCrudRepository
+import org.springframework.transaction.annotation.Transactional
 import java.math.BigInteger
 
 interface TransactionBulkRepository {
@@ -17,6 +18,11 @@ interface TransactionRepository :
     CoroutineCrudRepository<Transaction, AttoHash>,
     TransactionBulkRepository,
     AttoRepository {
+    // A locking read waits for a still-finishing INSERT when the commit acknowledgement is lost.
+    @Transactional
+    @Query("SELECT 1 FROM transaction WHERE hash = :hash FOR SHARE")
+    suspend fun findCommittedHash(hash: AttoHash): Int?
+
     @Query(
         """
             SELECT t.* FROM transaction t

@@ -11,13 +11,13 @@ import org.springframework.transaction.annotation.Transactional
 @Service
 class TransactionService(
     private val receivableService: ReceivableService,
-    private val transactionRepository: TransactionRepository,
+    private val ledgerTransaction: LedgerTransaction,
 ) {
     private val logger = KotlinLogging.logger {}
 
     @Transactional
     suspend fun saveAll(transactions: List<Transaction>) {
-        transactionRepository.insertAll(transactions)
+        ledgerTransaction.insertAll(transactions)
 
         transactions.forEach { transaction ->
             logger.debug { "Saved $transaction" }

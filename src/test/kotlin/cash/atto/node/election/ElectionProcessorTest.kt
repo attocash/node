@@ -11,13 +11,16 @@ import cash.atto.commons.AttoReceiveBlock
 import cash.atto.commons.AttoSignature
 import cash.atto.commons.AttoWork
 import cash.atto.commons.toAttoVersion
+import cash.atto.commons.toJavaInstant
 import cash.atto.node.EventPublisher
 import cash.atto.node.account.Account
 import cash.atto.node.account.AccountRepository
 import cash.atto.node.account.AccountService
 import cash.atto.node.account.AccountUpdated
 import cash.atto.node.network.NetworkMessagePublisher
+import cash.atto.node.transaction.LedgerTransaction
 import cash.atto.node.transaction.Transaction
+import cash.atto.node.transaction.TransactionRepository
 import cash.atto.node.transaction.TransactionSource
 import io.micrometer.core.instrument.MockClock
 import io.micrometer.core.instrument.simple.SimpleConfig
@@ -34,7 +37,9 @@ import kotlinx.coroutines.reactor.awaitSingle
 import kotlinx.coroutines.test.runTest
 import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.springframework.context.ApplicationEventPublisher
 import org.springframework.core.Ordered
 import org.springframework.transaction.ReactiveTransactionManager
 import org.springframework.transaction.TransactionDefinition
@@ -42,6 +47,7 @@ import org.springframework.transaction.reactive.AbstractReactiveTransactionManag
 import org.springframework.transaction.reactive.GenericReactiveTransaction
 import org.springframework.transaction.reactive.TransactionSynchronization
 import org.springframework.transaction.reactive.TransactionSynchronizationManager
+import org.springframework.transaction.reactive.TransactionalOperator
 import reactor.core.publisher.Mono
 import java.time.Duration
 import java.time.Instant
@@ -53,6 +59,67 @@ import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 
 class ElectionProcessorTest {
+    @Test
+    fun `a lost commit acknowledgement keeps the hash reserved until the original update is published`() =
+        runTest {
+            // Given
+            val previous = AttoHash(Random.nextBytes(32))
+            val transaction = Transaction.sample(previous = previous)
+            val account = sampleAccount(transaction.publicKey, previous, 1).copy(balance = AttoAmount(1UL))
+            val updated =
+                account.copy(
+                    height = 2,
+                    lastTransactionHash = transaction.hash,
+                    lastTransactionTimestamp = transaction.block.timestamp.toJavaInstant(),
+                    balance = transaction.block.balance,
+                )
+            val update = AccountUpdated(TransactionSource.ELECTION, account, updated, transaction)
+            val events = CopyOnWriteArrayList<Any>()
+            val publisher = EventPublisher(ApplicationEventPublisher { events.add(it) })
+            val repository = mockk<TransactionRepository>()
+            val ledger = LedgerTransaction(repository)
+            val lookups = AtomicInteger()
+            val releaseLookup = CompletableDeferred<Unit>()
+            coEvery { repository.insertAll(listOf(transaction)) } returns 1L
+            coEvery { repository.findCommittedHash(transaction.hash) } coAnswers {
+                if (lookups.incrementAndGet() == 1) error("database temporarily unavailable")
+                releaseLookup.await()
+                1
+            }
+            val service = mockk<AccountService>()
+            coEvery { service.add(TransactionSource.ELECTION, listOf(transaction)) } coAnswers {
+                publisher.publishAfterCommit(update)
+                ledger.insertAll(listOf(transaction))
+                listOf(updated)
+            }
+            val manager = RecordingReactiveTransactionManager(onCommit = { error("lost acknowledgement") })
+            val processor = newProcessor(service, manager, eventPublisher = publisher, ledgerTransaction = ledger)
+            try {
+                // When
+                processor.process(ElectionConsensusReached(account, transaction, emptyList()))
+                awaitCondition { lookups.get() == 2 }
+                val competingWrite =
+                    runCatching {
+                        ledger.execute(TransactionalOperator.create(RecordingReactiveTransactionManager())) {
+                            ledger.insertAll(listOf(transaction))
+                        }
+                    }
+
+                // Then
+                assertTrue(competingWrite.exceptionOrNull() is IllegalStateException)
+                assertEquals(1, processor.getBufferSize())
+                assertTrue(events.isEmpty())
+                releaseLookup.complete(Unit)
+                awaitCondition { processor.getBufferSize() == 0 }
+                assertEquals(update, events.single())
+                coVerify(exactly = 1) { repository.insertAll(any()) }
+                coVerify(exactly = 1) { service.add(any(), any()) }
+            } finally {
+                releaseLookup.complete(Unit)
+                processor.stop()
+            }
+        }
+
     @Test
     fun `worker persists queued consensus`() =
         runTest {
@@ -951,6 +1018,7 @@ class ElectionProcessorTest {
                 every { repository.findAllById(any<Iterable<AttoPublicKey>>()) } returns emptyFlow()
             },
         eventPublisher: EventPublisher = mockk(relaxed = true),
+        ledgerTransaction: LedgerTransaction = LedgerTransaction(mockk()),
     ): ElectionProcessor =
         ElectionProcessor(
             messagePublisher = mockk<NetworkMessagePublisher>(relaxed = true),
@@ -958,6 +1026,7 @@ class ElectionProcessorTest {
             accountService = accountService,
             accountRepository = accountRepository,
             meterRegistry = meterRegistry,
+            ledgerTransaction = ledgerTransaction,
             transactionManager = transactionManager,
         ).also { it.start() }
 

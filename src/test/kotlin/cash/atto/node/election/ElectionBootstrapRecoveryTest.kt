@@ -25,6 +25,7 @@ import cash.atto.node.executeAfterCommit
 import cash.atto.node.getCurrentTransaction
 import cash.atto.node.network.NetworkMessagePublisher
 import cash.atto.node.receivable.ReceivableRepository
+import cash.atto.node.transaction.LedgerTransaction
 import cash.atto.node.transaction.Transaction
 import cash.atto.node.transaction.TransactionReceived
 import cash.atto.node.transaction.TransactionService
@@ -134,6 +135,7 @@ class ElectionBootstrapRecoveryTest {
                         accountService = accountService,
                         accountRepository = repository,
                         meterRegistry = SimpleMeterRegistry(),
+                        ledgerTransaction = LedgerTransaction(mockk()),
                         transactionManager = TestTransactionManager(),
                     ).also { it.start() }
                 val multicaster = ApplicationConfiguration().applicationEventMulticaster() as SimpleApplicationEventMulticaster
@@ -316,6 +318,7 @@ class ElectionBootstrapRecoveryTest {
                     accountService = accountService,
                     accountRepository = repository,
                     meterRegistry = SimpleMeterRegistry(),
+                    ledgerTransaction = LedgerTransaction(mockk()),
                     transactionManager = transactionManager,
                 ).also { it.start() }
             val multicaster = ApplicationConfiguration().applicationEventMulticaster() as SimpleApplicationEventMulticaster

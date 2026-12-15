@@ -7,6 +7,7 @@ import cash.atto.node.account.AccountRepository
 import cash.atto.node.account.AccountService
 import cash.atto.node.account.getByAlgorithmAndPublicKey
 import cash.atto.node.bootstrap.TransactionStuck
+import cash.atto.node.transaction.LedgerTransaction
 import cash.atto.node.transaction.Transaction
 import cash.atto.node.transaction.TransactionSource
 import cash.atto.node.transaction.validation.TransactionValidationManager
@@ -19,7 +20,6 @@ import org.springframework.stereotype.Component
 import org.springframework.transaction.ReactiveTransactionManager
 import org.springframework.transaction.TransactionDefinition
 import org.springframework.transaction.reactive.TransactionalOperator
-import org.springframework.transaction.reactive.executeAndAwait
 import org.springframework.transaction.support.DefaultTransactionDefinition
 import kotlin.time.measureTime
 
@@ -33,6 +33,7 @@ class UncheckedTransactionProcessor(
     private val eventPublisher: EventPublisher,
     private val uncheckedTransactionRepository: UncheckedTransactionRepository,
     meterRegistry: MeterRegistry,
+    private val ledgerTransaction: LedgerTransaction,
     transactionManager: ReactiveTransactionManager,
 ) {
     private val batchSize = 1_000L
@@ -68,7 +69,7 @@ class UncheckedTransactionProcessor(
         val elapsed =
             measureTime {
                 resolved =
-                    resolutionTransaction.executeAndAwait {
+                    ledgerTransaction.execute(resolutionTransaction) {
                         resolveBatch(candidateTransactions)
                     }
             }

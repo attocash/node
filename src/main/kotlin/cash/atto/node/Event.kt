@@ -1,12 +1,9 @@
 package cash.atto.node
 
+import cash.atto.node.transaction.LedgerTransaction
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.reactor.awaitSingle
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.stereotype.Component
-import org.springframework.transaction.reactive.TransactionSynchronization
-import org.springframework.transaction.reactive.TransactionSynchronizationManager
-import reactor.core.publisher.Mono
 import java.time.Instant
 
 interface Event {
@@ -25,14 +22,11 @@ class EventPublisher(
     }
 
     suspend fun publishAfterCommit(event: Event) {
-        val manager = TransactionSynchronizationManager.forCurrentTransaction().awaitSingle()
-        manager.registerSynchronization(
-            object : TransactionSynchronization {
-                override fun afterCommit(): Mono<Void> =
-                    Mono.fromRunnable {
-                        publish(event)
-                    }
-            },
-        )
+        val batch = getCurrentTransaction()?.getResource(LedgerTransaction.Batch::class.java) as? LedgerTransaction.Batch
+        if (batch == null) {
+            executeAfterCommit { publish(event) }
+        } else {
+            batch.callbacks.addLast { publish(event) }
+        }
     }
 }
