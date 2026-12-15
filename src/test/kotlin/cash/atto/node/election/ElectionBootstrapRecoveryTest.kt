@@ -135,7 +135,7 @@ class ElectionBootstrapRecoveryTest {
                         accountService = accountService,
                         accountRepository = repository,
                         meterRegistry = SimpleMeterRegistry(),
-                        ledgerTransaction = LedgerTransaction(mockk(), mockk(), publisher),
+                        ledgerTransaction = LedgerTransaction(mockk(), mockk(), mockk(), publisher),
                         transactionManager = TestTransactionManager(),
                     ).also { it.start() }
                 val multicaster = ApplicationConfiguration().applicationEventMulticaster() as SimpleApplicationEventMulticaster
@@ -318,7 +318,7 @@ class ElectionBootstrapRecoveryTest {
                     accountService = accountService,
                     accountRepository = repository,
                     meterRegistry = SimpleMeterRegistry(),
-                    ledgerTransaction = LedgerTransaction(mockk(), mockk(), publisher),
+                    ledgerTransaction = LedgerTransaction(mockk(), mockk(), mockk(), publisher),
                     transactionManager = transactionManager,
                 ).also { it.start() }
             val multicaster = ApplicationConfiguration().applicationEventMulticaster() as SimpleApplicationEventMulticaster

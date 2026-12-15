@@ -79,7 +79,7 @@ class ElectionProcessorTest {
             val publisher = EventPublisher(ApplicationEventPublisher { events.add(it) })
             val repository = mockk<TransactionRepository>()
             val accounts = mockk<AccountCachedRepository>()
-            val ledger = LedgerTransaction(repository, accounts, publisher)
+            val ledger = LedgerTransaction(repository, accounts, mockk(), publisher)
             coEvery { accounts.refreshHeads(listOf(transaction.publicKey)) } coAnswers {
                 assertTrue(events.isEmpty())
             }
@@ -1024,7 +1024,7 @@ class ElectionProcessorTest {
                 every { repository.findAllById(any<Iterable<AttoPublicKey>>()) } returns emptyFlow()
             },
         eventPublisher: EventPublisher = mockk(relaxed = true),
-        ledgerTransaction: LedgerTransaction = LedgerTransaction(mockk(), mockk(), eventPublisher),
+        ledgerTransaction: LedgerTransaction = LedgerTransaction(mockk(), mockk(), mockk(), eventPublisher),
     ): ElectionProcessor =
         ElectionProcessor(
             messagePublisher = mockk<NetworkMessagePublisher>(relaxed = true),

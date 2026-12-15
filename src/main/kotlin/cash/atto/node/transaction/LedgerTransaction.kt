@@ -6,9 +6,13 @@ import cash.atto.node.EventPublisher
 import cash.atto.node.account.AccountCachedRepository
 import cash.atto.node.account.AccountUpdated
 import cash.atto.node.getCurrentTransaction
+import cash.atto.node.receivable.ReceivableCrudRepository
+import cash.atto.node.receivable.ReceivableSaved
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.toSet
 import org.springframework.stereotype.Component
 import org.springframework.transaction.ReactiveTransaction
 import org.springframework.transaction.reactive.TransactionSynchronization
@@ -21,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap
 class LedgerTransaction(
     private val repository: TransactionRepository,
     private val accounts: AccountCachedRepository,
+    private val receivables: ReceivableCrudRepository,
     private val publisher: EventPublisher,
 ) {
     private val logger = KotlinLogging.logger {}
@@ -83,6 +88,13 @@ class LedgerTransaction(
                 .map { it.updatedAccount.publicKey }
                 .distinct()
         if (publicKeys.isNotEmpty()) accounts.refreshHeads(publicKeys)
+
+        // Bootstrap can consume a SEND while its commit is being confirmed.
+        val hashes = batch.events.filterIsInstance<ReceivableSaved>().map { it.receivable.hash }
+        if (hashes.isNotEmpty()) {
+            val outstanding = receivables.findAllById(hashes).map { it.hash }.toSet()
+            batch.events.removeAll { it is ReceivableSaved && it.receivable.hash !in outstanding }
+        }
         batch.publishRemaining()
     }
 

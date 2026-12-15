@@ -176,7 +176,7 @@ class UncheckedTransactionProcessorTest {
                 eventPublisher = eventPublisher,
                 uncheckedTransactionRepository = repository,
                 meterRegistry = SimpleMeterRegistry(),
-                ledgerTransaction = LedgerTransaction(mockk(), mockk(), eventPublisher),
+                ledgerTransaction = LedgerTransaction(mockk(), mockk(), mockk(), eventPublisher),
                 transactionManager = transactionManager,
             )
         return Fixture(

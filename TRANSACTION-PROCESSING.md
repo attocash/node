@@ -169,7 +169,7 @@ listener does not mean every event changes its state. Definitions live beside th
 | After-commit event | Registered by | Behavior listeners |
 | --- | --- | --- |
 | `AccountUpdated` | [AccountService.add][account-service], for `ELECTION` or `BOOTSTRAP` | [TransactionPrioritizer][transaction-prioritizer], [Election][election], [ElectionProcessor][election-processor], [ElectionVoter][election-voter], [VotePrioritizer][vote-prioritizer], [VoteCleaner][vote-cleaner], [VoteWeighter][vote-weighter], [AccountController][account-controller], [TransactionPublicationController][transaction-publication], [TransactionController][transaction-controller] |
-| `ReceivableSaved` | [ReceivableService.saveAll][receivable-service], after a successful insert | [ReceivableController][receivable-controller]; each stream buffers live updates before scanning the database, then suppresses notifications matching retained database hashes |
+| `ReceivableSaved` | [ReceivableService.saveAll][receivable-service] registers the event after insertion. During recovery [LedgerTransaction][ledger-transaction] publishes only hashes still outstanding at the recovery lookup. | [ReceivableController][receivable-controller] buffers live updates before scanning the database, then suppresses notifications matching retained database hashes. |
 | `AccountEntrySaved` | [AccountEntryService.saveAll][entry-service], historical nodes | [AccountEntryController][entry-controller] |
 
 `TransactionFailure` is the shared contract for transaction/election admission rejection, validation exceptions,
@@ -223,6 +223,10 @@ the original `BOOTSTRAP` or `ELECTION` source. A concurrent read can refill the 
 and commit. Before publishing recovered events, [AccountCachedRepository][account-repository] reloads the affected
 heads directly from storage and preserves any newer cached height. Voting weights still use the original account
 transitions. The reservations and pending events live only in this process.
+
+An `OPEN` or `RECEIVE` can consume a receivable while the sender's commit is uncertain. Recovery checks the
+remaining `ReceivableSaved` hashes together against the receivable table before publication. It drops consumed
+hashes and retains account and history events in their original order. Normal commits skip this extra query.
 
 Bootstrap can reach the same persistence and completion owners without traversing a normal election. See
 [README: Bootstrapping / catching up](README.md#bootstrapping--catching-up) for the broader discovery overview.
