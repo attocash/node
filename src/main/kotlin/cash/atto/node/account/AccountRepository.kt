@@ -130,6 +130,11 @@ class AccountCachedRepository(
             }
         }
 
+    internal suspend fun refreshHeads(publicKeys: List<AttoPublicKey>) {
+        // A read during an uncertain commit may have refilled the cache with the previous head.
+        accountCrudRepository.findAllById(publicKeys).collect { putIfNewer(it) }
+    }
+
     private fun putIfNewer(account: Account): Account? =
         cache.compute(account.publicKey) { _, existingValue ->
             if (existingValue != null && existingValue.height > account.height) {

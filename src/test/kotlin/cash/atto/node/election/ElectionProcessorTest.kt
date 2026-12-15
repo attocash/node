@@ -14,6 +14,7 @@ import cash.atto.commons.toAttoVersion
 import cash.atto.commons.toJavaInstant
 import cash.atto.node.EventPublisher
 import cash.atto.node.account.Account
+import cash.atto.node.account.AccountCachedRepository
 import cash.atto.node.account.AccountRepository
 import cash.atto.node.account.AccountService
 import cash.atto.node.account.AccountUpdated
@@ -77,7 +78,11 @@ class ElectionProcessorTest {
             val events = CopyOnWriteArrayList<Any>()
             val publisher = EventPublisher(ApplicationEventPublisher { events.add(it) })
             val repository = mockk<TransactionRepository>()
-            val ledger = LedgerTransaction(repository)
+            val accounts = mockk<AccountCachedRepository>()
+            val ledger = LedgerTransaction(repository, accounts, publisher)
+            coEvery { accounts.refreshHeads(listOf(transaction.publicKey)) } coAnswers {
+                assertTrue(events.isEmpty())
+            }
             val lookups = AtomicInteger()
             val releaseLookup = CompletableDeferred<Unit>()
             coEvery { repository.insertAll(listOf(transaction)) } returns 1L
@@ -112,6 +117,7 @@ class ElectionProcessorTest {
                 releaseLookup.complete(Unit)
                 awaitCondition { processor.getBufferSize() == 0 }
                 assertEquals(update, events.single())
+                coVerify(exactly = 1) { accounts.refreshHeads(listOf(transaction.publicKey)) }
                 coVerify(exactly = 1) { repository.insertAll(any()) }
                 coVerify(exactly = 1) { service.add(any(), any()) }
             } finally {
@@ -1018,7 +1024,7 @@ class ElectionProcessorTest {
                 every { repository.findAllById(any<Iterable<AttoPublicKey>>()) } returns emptyFlow()
             },
         eventPublisher: EventPublisher = mockk(relaxed = true),
-        ledgerTransaction: LedgerTransaction = LedgerTransaction(mockk()),
+        ledgerTransaction: LedgerTransaction = LedgerTransaction(mockk(), mockk(), eventPublisher),
     ): ElectionProcessor =
         ElectionProcessor(
             messagePublisher = mockk<NetworkMessagePublisher>(relaxed = true),

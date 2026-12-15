@@ -8,9 +8,11 @@ import cash.atto.commons.AttoSigner
 import cash.atto.commons.toAtto
 import cash.atto.commons.worker.AttoWorker
 import cash.atto.node.account.Account
+import cash.atto.node.account.AccountCrudRepository
 import cash.atto.node.account.AccountRepository
 import cash.atto.node.account.AccountService
 import cash.atto.node.account.AccountUpdated
+import cash.atto.node.transaction.validation.TransactionValidationManager
 import cash.atto.node.vote.weight.VoteWeighter
 import io.r2dbc.spi.ConnectionFactory
 import kotlinx.coroutines.CompletableDeferred
@@ -30,6 +32,7 @@ import org.springframework.context.ApplicationListener
 import org.springframework.context.ConfigurableApplicationContext
 import org.springframework.context.PayloadApplicationEvent
 import org.springframework.r2dbc.connection.R2dbcTransactionManager
+import org.springframework.transaction.TransactionSystemException
 import org.springframework.transaction.reactive.GenericReactiveTransaction
 import org.springframework.transaction.reactive.TransactionSynchronizationManager
 import org.springframework.transaction.reactive.TransactionalOperator
@@ -50,10 +53,68 @@ class LedgerTransactionTest
         private val ledger: LedgerTransaction,
         private val signer: AttoSigner,
         private val accounts: AccountRepository,
+        private val storedAccounts: AccountCrudRepository,
         private val accountService: AccountService,
+        private val validation: TransactionValidationManager,
         private val transactions: TransactionRepository,
         private val weights: VoteWeighter,
     ) {
+        @Test
+        fun `recovery refreshes a stale cache refill before the next block is validated`() =
+            runBlocking {
+                // Given
+                val previous = checkNotNull(accounts.findById(signer.publicKey))
+                val transaction = send(previous)
+                val evicted = CompletableDeferred<Unit>()
+                val finishCommit = CompletableDeferred<Unit>()
+                val manager =
+                    object : R2dbcTransactionManager(factory) {
+                        private lateinit var commit: Mono<Void>
+
+                        override fun doCommit(
+                            synchronizationManager: TransactionSynchronizationManager,
+                            status: GenericReactiveTransaction,
+                        ): Mono<Void> {
+                            // Spring sees an unknown outcome while MySQL is still finishing the commit.
+                            commit = super.doCommit(synchronizationManager, status)
+                            return Mono.error(TransactionSystemException("Commit acknowledgement unavailable"))
+                        }
+
+                        override fun doCleanupAfterCompletion(
+                            synchronizationManager: TransactionSynchronizationManager,
+                            transaction: Any,
+                        ): Mono<Void> {
+                            evicted.complete(Unit)
+                            return mono { finishCommit.await() }
+                                .then(commit)
+                                .then(super.doCleanupAfterCompletion(synchronizationManager, transaction))
+                        }
+                    }
+
+                // When
+                val election =
+                    async {
+                        ledger.execute(TransactionalOperator.create(manager)) {
+                            accountService.add(TransactionSource.ELECTION, listOf(transaction))
+                        }
+                    }
+                try {
+                    withTimeout(10_000) { evicted.await() }
+                    assertEquals(previous.height, accounts.findById(signer.publicKey)?.height)
+                } finally {
+                    finishCommit.complete(Unit)
+                }
+                withTimeout(10_000) { election.await() }
+
+                // Then
+                val durable = checkNotNull(storedAccounts.findById(signer.publicKey))
+                val cached = checkNotNull(accounts.findById(signer.publicKey))
+                assertEquals(transaction.hash, durable.lastTransactionHash)
+                assertEquals(durable.lastTransactionHash, cached.lastTransactionHash)
+                assertNull(validation.validate(cached, send(durable)))
+                await().atMost(5, TimeUnit.SECONDS).until { weights.get(previous.representativePublicKey) == durable.balance }
+            }
+
         @Test
         fun `a lost acknowledgement recovers the original voting weight change even after bootstrap advances the head`() =
             runBlocking {

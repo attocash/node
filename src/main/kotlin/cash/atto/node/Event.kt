@@ -26,7 +26,7 @@ class EventPublisher(
         if (batch == null) {
             executeAfterCommit { publish(event) }
         } else {
-            batch.callbacks.addLast { publish(event) }
+            batch.events.addLast(event)
         }
     }
 }

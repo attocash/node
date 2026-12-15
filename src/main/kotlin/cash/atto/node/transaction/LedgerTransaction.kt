@@ -1,6 +1,10 @@
 package cash.atto.node.transaction
 
 import cash.atto.commons.AttoHash
+import cash.atto.node.Event
+import cash.atto.node.EventPublisher
+import cash.atto.node.account.AccountCachedRepository
+import cash.atto.node.account.AccountUpdated
 import cash.atto.node.getCurrentTransaction
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
@@ -16,6 +20,8 @@ import java.util.concurrent.ConcurrentHashMap
 @Component
 class LedgerTransaction(
     private val repository: TransactionRepository,
+    private val accounts: AccountCachedRepository,
+    private val publisher: EventPublisher,
 ) {
     private val logger = KotlinLogging.logger {}
     private val pendingHashes = ConcurrentHashMap.newKeySet<AttoHash>()
@@ -38,7 +44,7 @@ class LedgerTransaction(
         operator: TransactionalOperator,
         block: suspend (ReactiveTransaction) -> T,
     ): T {
-        val batch = Batch()
+        val batch = Batch(publisher)
         var completed: T? = null
         try {
             return operator.executeAndAwait { transaction ->
@@ -47,7 +53,7 @@ class LedgerTransaction(
                 manager.bindResource(Batch::class.java, batch)
                 try {
                     val result = block(transaction)
-                    if (batch.callbacks.isNotEmpty()) manager.registerSynchronization(batch)
+                    if (batch.events.isNotEmpty()) manager.registerSynchronization(batch)
                     completed = result
                     result
                 } finally {
@@ -62,11 +68,22 @@ class LedgerTransaction(
             // A plain INSERT succeeded for every hash. One durable row proves the entire transaction committed.
             if (!retryRecovery { repository.findCommittedHash(hash) != null }) throw failure
             logger.warn(failure) { "Recovered committed ledger batch containing $hash" }
-            retryRecovery { batch.publishRemaining() }
+            retryRecovery { recover(batch) }
             return result
         } finally {
             batch.hashes.forEach(pendingHashes::remove)
         }
+    }
+
+    private suspend fun recover(batch: Batch) {
+        // Validation needs the current heads. Weight changes still need the original event snapshots.
+        val publicKeys =
+            batch.events
+                .filterIsInstance<AccountUpdated>()
+                .map { it.updatedAccount.publicKey }
+                .distinct()
+        if (publicKeys.isNotEmpty()) accounts.refreshHeads(publicKeys)
+        batch.publishRemaining()
     }
 
     private suspend fun <T> retryRecovery(action: suspend () -> T): T {
@@ -84,16 +101,18 @@ class LedgerTransaction(
         }
     }
 
-    internal class Batch : TransactionSynchronization {
+    internal class Batch(
+        private val publisher: EventPublisher,
+    ) : TransactionSynchronization {
         val hashes = mutableListOf<AttoHash>()
-        val callbacks = ArrayDeque<() -> Unit>()
+        val events = ArrayDeque<Event>()
 
         override fun afterCommit(): Mono<Void> = Mono.fromRunnable { publishRemaining() }
 
         fun publishRemaining() {
-            while (callbacks.isNotEmpty()) {
-                callbacks.first().invoke()
-                callbacks.removeFirst()
+            while (events.isNotEmpty()) {
+                publisher.publish(events.first())
+                events.removeFirst()
             }
         }
     }
