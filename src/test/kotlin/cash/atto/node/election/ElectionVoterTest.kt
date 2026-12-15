@@ -12,8 +12,10 @@ import cash.atto.commons.AttoSignature
 import cash.atto.commons.AttoSigner
 import cash.atto.commons.AttoVote
 import cash.atto.commons.AttoWork
+import cash.atto.commons.toAtto
 import cash.atto.commons.toAttoHeight
 import cash.atto.commons.toAttoVersion
+import cash.atto.commons.toJavaInstant
 import cash.atto.node.EventPublisher
 import cash.atto.node.account.Account
 import cash.atto.node.account.AccountRepository
@@ -37,7 +39,10 @@ import io.mockk.impl.annotations.RelaxedMockK
 import io.mockk.junit5.MockKExtension
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -286,6 +291,58 @@ class ElectionVoterTest {
             }
             coVerify(exactly = 0) {
                 signer.sign(match<AttoVote> { it.isFinal() && it.blockHash == laterTransaction.hash })
+            }
+        }
+
+    @Test
+    fun `should sign the original candidate when cached signing starts after a leader change`() =
+        runTest {
+            // Given
+            (ReflectionTestUtils.getField(electionVoter, "scope") as CoroutineScope).cancel()
+            ReflectionTestUtils.setField(electionVoter, "scope", backgroundScope)
+            every { thisNode.publicKey } returns signer.publicKey
+            every { thisNode.algorithm } returns AttoAlgorithm.V1
+            coEvery { signer.sign(any<AttoVote>()) } returns AttoSignature(Random.nextBytes(64))
+
+            val original = Transaction.sample()
+            val block = original.block as AttoReceiveBlock
+            val timestamp = block.timestamp.toJavaInstant()
+            val alternative = original.copy(block = block.copy(timestamp = timestamp.minusMillis(1).toAtto()))
+            val previous =
+                Account(
+                    publicKey = block.publicKey,
+                    network = block.network,
+                    version = block.version,
+                    algorithm = block.algorithm,
+                    height = block.height.value.toLong() - 1,
+                    balance = AttoAmount(1UL),
+                    lastTransactionTimestamp = timestamp.minusSeconds(1),
+                    lastTransactionHash = block.previous,
+                    representativeAlgorithm = block.algorithm,
+                    representativePublicKey = block.publicKey,
+                )
+            val updated =
+                previous.copy(
+                    height = block.height.value.toLong(),
+                    balance = block.balance,
+                    lastTransactionTimestamp = timestamp,
+                    lastTransactionHash = original.hash,
+                )
+            electionVoter.process(ElectionStarted(previous, original, timestamp))
+            electionVoter.process(ElectionStarted(previous, alternative, timestamp.plusMillis(1)))
+
+            // When
+            electionVoter.process(ElectionConsensusChanged(previous, alternative, timestamp.plusMillis(2)))
+            testScheduler.runCurrent()
+            electionVoter.process(ElectionConsensusReached(previous, original, emptyList(), timestamp.plusMillis(3)))
+            electionVoter.process(AccountUpdated(TransactionSource.ELECTION, previous, updated, original, timestamp.plusMillis(4)))
+            testScheduler.runCurrent()
+
+            // Then
+            verify(exactly = 1) {
+                eventPublisher.publish(
+                    match { it is VoteValidated && it.vote.isFinal() && it.transaction == original && it.vote.blockHash == original.hash },
+                )
             }
         }
 

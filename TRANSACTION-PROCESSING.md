@@ -127,6 +127,9 @@ flowchart TB
 [ElectionVoter][election-voter] also reacts to consensus reached and expiring/expired elections. After an
 `AccountUpdated` from `ELECTION`, it launches final-vote publication for the committed transaction; bootstrap-sourced
 updates do not take this branch. An `OLD_TRANSACTION` rejection has a separate account-lookup path for final voting.
+The voter captures one candidate under the consensus mutex for both the final-vote cache key and the signing job.
+If the leader changes before the job runs, the signature still covers the original candidate. A different winner
+gets a fresh signature.
 Provisional votes broadcast to voters; final votes broadcast to everyone. Network publication and local `VoteValidated`
 publication remain separate asynchronous deliveries.
 
@@ -200,7 +203,7 @@ part of the account transaction merely because they consume the consensus event.
 | Account stream snapshot and latest heights | [AccountController][account-controller]; registered SharedFlow subscription and one height map per collection | `onSubscription` reads the database after registration. Concurrent live emissions wait until that subscriber finishes its snapshot; the same subscription then delivers live updates. `forwardHeightBy` suppresses equal/older heights per requested address. Cancellation or a failed query detaches the subscriber. |
 | Transaction and account-entry stream snapshots | [TransactionController][transaction-controller] and [AccountEntryController][account-entry-controller]; one registered SharedFlow subscription per hash or account range | `onSubscription` reads the database after registration, then the same subscription supplies live updates. Hash streams take one result; range streams sort and deduplicate by height and complete at the requested count. Cancellation detaches the subscription and cancels a pending snapshot read. |
 | Receivable stream snapshot hashes and live buffer | [ReceivableController][receivable-controller]; one collecting coroutine owns the snapshot hash set, one child collector sends to a bounded live channel | Live subscription starts before the database scan. Database hashes remain for delayed overlapping notifications; live-only hashes are never added. The stream drains database rows before consuming live updates. Backpressure suspends live producers, and cancellation or a failed scan cancels the live collector and channel. |
-| Local voting/signing jobs | [ElectionVoter][election-voter]; consensus state, mutexes, coroutine jobs | Provisional updates, cancellation, and committed final-vote publication have distinct lifecycles. Trace them before changing cleanup. |
+| Local voting/signing jobs | [ElectionVoter][election-voter] owns consensus state, mutexes and coroutine jobs | A cached signature and its key refer to the same captured candidate. Provisional updates, cancellation, and committed final-vote publication have distinct lifecycles. |
 | Bootstrap persistence observations and admission target | [BootstrapLoadMonitor][bootstrap-load]; synchronized recording and polling, with a volatile capacity snapshot | Insert completion records elapsed time, successful discovery persistence records attempted rows after commit, and non-cancelled failure records a reset. Each poll consumes its accumulated observations once. Metric registration and meter values do not drive admission. |
 
 The intended admission invariant is **one current election height per public key**, with competing hashes at that

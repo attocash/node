@@ -167,10 +167,11 @@ class ElectionVoter(
                 }
                 started = true
                 if (canVote(voteWeighter.get())) {
+                    val candidate = transaction
                     cachedFinalVote =
                         CachedVote(
-                            transaction.hash,
-                            scope.async { signVote(transaction, AttoVote.finalTimestamp.toJavaInstant()) },
+                            candidate.hash,
+                            scope.async { signVote(candidate, AttoVote.finalTimestamp.toJavaInstant()) },
                         )
                 }
                 applyConsensus(transaction, timestamp, forceVote = true)
