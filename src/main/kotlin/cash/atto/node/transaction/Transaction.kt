@@ -9,10 +9,12 @@ import cash.atto.commons.AttoTransaction
 import cash.atto.commons.AttoWork
 import cash.atto.node.Event
 import cash.atto.node.account.Account
+import com.fasterxml.jackson.annotation.JsonIgnore
 import kotlinx.io.Buffer
 import org.springframework.data.annotation.Id
 import org.springframework.data.annotation.Transient
 import org.springframework.data.domain.Persistable
+import java.net.URI
 import java.time.Instant
 
 data class PublicKeyHeight(
@@ -29,6 +31,10 @@ data class Transaction(
     val work: AttoWork,
     val receivedAt: Instant = Instant.now(),
     val persistedAt: Instant? = null,
+    /** Original peer for a live push. HTTP submissions have no sending peer. */
+    @Transient
+    @get:JsonIgnore
+    val receivedFrom: URI? = null,
 ) : Persistable<AttoHash> {
     companion object {}
 
@@ -86,11 +92,12 @@ data class Transaction(
             "receivedAt=$receivedAt, persistedAt=$persistedAt)"
 }
 
-fun AttoTransaction.toTransaction(): Transaction =
+fun AttoTransaction.toTransaction(receivedFrom: URI? = null): Transaction =
     Transaction(
         block = block,
         signature = signature,
         work = work,
+        receivedFrom = receivedFrom,
     )
 
 /**

@@ -66,8 +66,9 @@ flowchart TB
 
 1. **Admission:** [TransactionPublicationController.publishAndConfirm][transaction-publication] checks transaction structure and
    network, registers a hash-specific pending result, and publishes a REST-sourced message. Peer pushes come through
-   [NodeConnectionManager.manage][connections]. Both reach `TransactionPrioritizer.add(message)`; rebroadcast tracking
-   independently observes the same message.
+   [NodeConnectionManager.manage][connections]. [TransactionPrioritizer.add][transaction-prioritizer] records the
+   admitted peer's URI in [Transaction.receivedFrom][transaction-types] or leaves it null for HTTP. This local
+   metadata follows buffered and queued transactions through validation. Duplicates do not change the admitted source.
 2. **Prioritization:** [TransactionPrioritizer][transaction-prioritizer] suppresses duplicate hashes, buffers transactions
    whose send/previous dependency is a known pending transaction, and queues the rest. Its demand-driven worker
    rechecks dependencies and claims the pending hash while the queue holds its group lock, then publishes
@@ -100,6 +101,13 @@ flowchart TB
    events for other candidates. The prioritizer releases the matching hash on `AccountUpdated` or a processing failure,
    then requeues its buffered dependents. A published completion event does not mean every listener has finished.
    Bootstrap also produces this event; consumers must inspect its source where behavior differs.
+
+On `TransactionValidated`, [TransactionRebroadcaster][transaction-rebroadcaster] immediately publishes one broadcast
+to all connected peers for an HTTP submission. Peer transactions enter a queue that drains every 100 ms.
+Each relay excludes the original sender and any other senders recorded for that hash before dequeue, then
+[targets every remaining voter and a random sample of non-voters](NETWORK.md#sending-and-keepalives).
+Sender tracking runs independently of validation, so only the original sender is guaranteed to be known.
+[ElectionProcessor][election-processor] separately sends expiring candidates to voters.
 
 ## Vote processing
 
@@ -136,8 +144,7 @@ Provisional votes broadcast to voters; final votes broadcast to everyone. Networ
 publication remain separate asynchronous deliveries.
 
 [VoteRebroadcaster][vote-rebroadcaster] independently tracks `VoteReceived`, queues `VoteValidated` for rebroadcast,
-and cleans up rejected/dropped votes. [TransactionRebroadcaster][transaction-rebroadcaster] independently tracks inbound
-transactions and reacts to validation, rejection, and queue drops. Its dequeue remains scheduled.
+and cleans up rejected/dropped votes.
 
 ## Events and completion
 
@@ -197,6 +204,7 @@ part of the account transaction merely because they consume the consensus event.
 | Pending HTTP publication attempts | [PendingTransactionRegistry][pending-publications], owned by [TransactionPublicationController][transaction-publication]; concurrent hash map with per-hash registration/removal of waiter counts and replayed results | Registration precedes publication. Same-hash requests can share one attempt; joining and retiring waiters update membership and counts atomically so a retiring caller cannot detach a new waiter; each caller removes only its own registration on completion or cancellation. A suspended election-rejection lookup completes only the attempt it observed, so it cannot replace a confirmation or complete a newer publication. |
 | Pending hashes and dependent transactions | [TransactionPrioritizer][transaction-prioritizer]; concurrent map, with atomic operations per dependency hash | The single worker registers each dispatched hash before validation. `computeIfPresent` attaches hash-deduplicated dependents; `AccountUpdated` and processing failures detach only the completed hash, then requeue dependents outside map callbacks. Election owners report stale/obsolete candidates through failure events. The inbound duplicate filter is advisory; queue admission and the pending claim enforce unique processing. |
 | Transaction priority queue and queued hash membership | [TransactionQueue][transaction-queue]; existing lock per priority group | Queue admission and dequeue claims run under the same group lock, preventing a duplicate from slipping between queue removal and pending registration. The queue deduplicates hashes even when arrival metadata or work differs. Callbacks do not mutate the queue or publish events; deferred candidates leave the queue only after their dependency takes ownership. |
+| Peer transaction relays | [TransactionRebroadcaster][transaction-rebroadcaster] owns a concurrent FIFO and a per-hash sender cache | Inbound peer pushes add senders atomically per hash. Dequeue detaches the sender set before publication. Recoverable rejections preserve senders across retries of the same hash. HTTP validation, terminal rejections and queue drops discard the set. Entries expire after one minute without a new push. |
 | Candidates, votes, pending consensus, cached confirmed heights | [Election][election]; one coroutine mutex for keyed elections, pending markers, their per-account height index, the bounded confirmed-height cache, clear, and detached diagnostic snapshots | Consensus moves the public key/height into `pendingConsensus` while retaining its index membership. `AccountUpdated` and `ElectionDiscarded` advance the retained confirmed height and inspect only that account's indexed active/pending heights for retirement. Newer work is preserved. Exact-height competitors receive `ElectionLost`; historical candidates receive `ElectionRejected`. Expiry and clear also remove index membership. Admission rejects pending or cached completed heights. Snapshot and size queries suspend on the same mutex as transitions. The synchronous Spring info contributor, gauge callback, and CacheSupport clear boundary use localized blocking bridges. Diagnostics copy nested candidates, votes, weights, and quorum while holding the mutex; readers cannot mutate live elections. |
 | Votes awaiting an election and priority queue | [VotePrioritizer][vote-prioritizer]; mutex plus concurrent election membership | `ElectionStarted` releases buffered votes; rejection drops buffered votes; account completion and expiry remove active membership. |
 | Consensus awaiting local persistence | [ElectionProcessor][election-processor] uses `bufferLock`, a hash-keyed `LinkedHashMap` and one drain worker | Exact duplicates retain their insertion position. A batch stops before repeating a public key. After commit recovery rules out a successful write, use the account reconciliation read and publish `ElectionDiscarded` before removing obsolete work. Publication occurs outside the buffer lock. Unresolved work stays queued. |

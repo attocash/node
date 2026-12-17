@@ -11,6 +11,8 @@ import org.springframework.stereotype.Component
 import java.net.InetSocketAddress
 import java.net.URI
 import java.time.Instant
+import kotlin.math.ceil
+import kotlin.math.ln
 
 sealed interface NetworkMessage<T : AttoMessage> : ResolvableTypeProvider {
     val payload: T
@@ -43,6 +45,7 @@ data class DirectNetworkMessage<T : AttoMessage>(
 enum class BroadcastStrategy {
     EVERYONE,
     VOTERS,
+    VOTERS_AND_SAMPLE,
 }
 
 data class BroadcastNetworkMessage<T : AttoMessage>(
@@ -51,14 +54,29 @@ data class BroadcastNetworkMessage<T : AttoMessage>(
     override val payload: T,
     override val timestamp: Instant = Instant.now(),
 ) : NetworkMessage<T> {
-    fun accepts(node: AttoNode): Boolean {
-        if (exceptions.contains(node.publicUri)) {
-            return false
-        }
-
+    fun recipients(nodes: Sequence<AttoNode>): List<URI> {
+        val eligible = nodes.filter { it.publicUri !in exceptions }
         return when (strategy) {
-            BroadcastStrategy.EVERYONE -> true
-            BroadcastStrategy.VOTERS -> node.isVoter()
+            BroadcastStrategy.EVERYONE -> {
+                eligible.map { it.publicUri }.toList()
+            }
+
+            BroadcastStrategy.VOTERS -> {
+                eligible.filter { it.isVoter() }.map { it.publicUri }.toList()
+            }
+
+            BroadcastStrategy.VOTERS_AND_SAMPLE -> {
+                val (voters, others) = eligible.partition { it.isVoter() }
+                // Voters are additional recipients and never consume a random slot.
+                val sample =
+                    if (others.size <= 2) {
+                        others
+                    } else {
+                        val fanout = ceil(ln((voters.size + others.size).toDouble())).toInt()
+                        others.shuffled().take(fanout)
+                    }
+                (voters + sample).map { it.publicUri }
+            }
         }
     }
 }

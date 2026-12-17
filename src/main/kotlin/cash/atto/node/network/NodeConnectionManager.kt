@@ -177,12 +177,8 @@ class NodeConnectionManager(
 
         logger.trace { "Sending $networkMessage" }
 
-        connectionMap.values
-            .asSequence()
-            .filter { networkMessage.accepts(it.node) }
-            .map { it.node.publicUri }
-            .toList()
-            .forEach { send(it, message) }
+        val nodes = connectionMap.values.asSequence().map { it.node }
+        networkMessage.recipients(nodes).forEach { send(it, message) }
     }
 
     @EventListener

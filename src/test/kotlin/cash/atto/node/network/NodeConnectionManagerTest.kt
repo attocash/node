@@ -6,7 +6,9 @@ import cash.atto.commons.AttoPublicKey
 import cash.atto.node.EventPublisher
 import cash.atto.protocol.AttoKeepAlive
 import cash.atto.protocol.AttoNode
+import cash.atto.protocol.AttoTransactionPush
 import cash.atto.protocol.NodeFeature
+import cash.atto.protocol.localTransaction
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -20,11 +22,87 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import java.net.InetSocketAddress
 import java.net.URI
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class NodeConnectionManagerTest {
+    @ParameterizedTest
+    @CsvSource(
+        "0,0,0",
+        "0,1,1",
+        "0,2,2",
+        "0,3,2",
+        "0,7,2",
+        "0,8,3",
+        "0,60,5",
+        "3,0,0",
+        "8,1,1",
+        "5,3,3",
+        "20,3,3",
+        "3,7,3",
+        "10,50,5",
+    )
+    fun `peer relay targets all eligible voters and a separate sample of non-voters`(
+        voterCount: Int,
+        otherCount: Int,
+        expectedSample: Int,
+    ) = runTest {
+        // Given
+        val manager = manager()
+        val voterSender = node(1).copy(features = setOf(NodeFeature.VOTING))
+        val otherSender = node(2)
+        val senders = setOf(voterSender.publicUri, otherSender.publicUri)
+        val voters =
+            (1..voterCount).map {
+                val features = if (it == 1) setOf(NodeFeature.VOTING, NodeFeature.HISTORICAL) else setOf(NodeFeature.VOTING)
+                node((it + 2).toByte()).copy(features = features)
+            }
+        val others = (1..otherCount).map { node((it + voterCount + 2).toByte()) }
+        val sessions = (listOf(voterSender, otherSender) + voters + others).associateWith { ChannelSession() }
+        try {
+            sessions.forEach { (peer, session) ->
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    manager.manage(peer, InetSocketAddress("127.0.0.1", peer.publicUri.port), session)
+                }
+            }
+            val push = AttoTransactionPush(localTransaction())
+
+            // When
+            manager.send(BroadcastNetworkMessage(BroadcastStrategy.VOTERS_AND_SAMPLE, senders, push))
+
+            // Then
+            assertEquals(0, sessions.getValue(voterSender).sent)
+            assertEquals(0, sessions.getValue(otherSender).sent)
+            voters.forEach { assertEquals(1, sessions.getValue(it).sent) }
+            assertEquals(expectedSample, others.count { sessions.getValue(it).sent == 1 })
+            assertTrue(sessions.values.all { it.sent <= 1 })
+        } finally {
+            sessions.values.forEach { it.cancel() }
+            manager.stop()
+        }
+    }
+
+    @Test
+    fun `everyone and voter broadcasts retain all matching peers except excluded URIs`() {
+        // Given
+        val peers = (1..10).map { node(it.toByte()) }
+        val voter = node(11).copy(features = setOf(NodeFeature.VOTING))
+        val excluded = node(12).copy(features = setOf(NodeFeature.VOTING))
+        val nodes = peers + voter + excluded
+        val message = BroadcastNetworkMessage(BroadcastStrategy.EVERYONE, setOf(excluded.publicUri), AttoKeepAlive())
+
+        // When
+        val everyone = message.recipients(nodes.asSequence())
+        val voters = message.copy(strategy = BroadcastStrategy.VOTERS).recipients(nodes.asSequence())
+
+        // Then
+        assertEquals((peers + voter).map { it.publicUri }, everyone)
+        assertEquals(listOf(voter.publicUri), voters)
+    }
+
     @Test
     fun `connection metadata immediately follows registration replacement and completion`() =
         runTest {
@@ -142,7 +220,12 @@ class NodeConnectionManagerTest {
         var closeInitiated = false
             private set
 
-        override suspend fun send(message: ByteArray) = Unit
+        var sent = 0
+            private set
+
+        override suspend fun send(message: ByteArray) {
+            sent++
+        }
 
         override suspend fun close() {
             closeInitiated = true

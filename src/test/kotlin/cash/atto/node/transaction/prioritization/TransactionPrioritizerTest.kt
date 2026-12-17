@@ -469,6 +469,40 @@ internal class TransactionPrioritizerTest {
     }
 
     @ParameterizedTest
+    @EnumSource(MessageSource::class)
+    fun `the admitted source survives dependency buffering and duplicates from another source`(source: MessageSource) {
+        // Given
+        val chain = Chain()
+        val parent = chain.receive(chain.initial)
+        val child = chain.receive(chain.saved(parent))
+        val peer = URI("ws://peer:8080")
+        val local = URI("ws://local:8080")
+
+        fun message(origin: MessageSource) =
+            InboundNetworkMessage(
+                origin,
+                if (origin == MessageSource.REST) local else peer,
+                InetSocketAddress("127.0.0.1", 8080),
+                AttoTransactionPush(child.toAttoTransaction()),
+            )
+        Fixture(maxActive = 1).use { fixture ->
+            fixture.prioritizer.add(parent)
+            fixture.awaitReceived(1)
+
+            // When
+            fixture.prioritizer.add(message(source))
+            fixture.prioritizer.add(message(MessageSource.entries.single { it != source }))
+            fixture.prioritizer.process(chain.updated(parent))
+
+            // Then
+            fixture.awaitReceived(2)
+            val admitted = fixture.received.last()
+            assertEquals(child.hash, admitted.hash)
+            assertEquals(if (source == MessageSource.REST) null else peer, admitted.receivedFrom)
+        }
+    }
+
+    @ParameterizedTest
     @EnumSource(value = FailureKind::class, names = ["EXPIRED", "REJECTED", "VALIDATION_FAILED"])
     fun `recoverable processing failure allows an inbound transaction hash to be retried`(failureKind: FailureKind) {
         // Given

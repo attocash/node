@@ -9,6 +9,7 @@ import cash.atto.node.DuplicateDetector
 import cash.atto.node.EventPublisher
 import cash.atto.node.account.AccountUpdated
 import cash.atto.node.network.InboundNetworkMessage
+import cash.atto.node.network.MessageSource
 import cash.atto.node.transaction.Transaction
 import cash.atto.node.transaction.TransactionDropped
 import cash.atto.node.transaction.TransactionFailure
@@ -84,7 +85,12 @@ class TransactionPrioritizer(
             return
         }
 
-        add(transaction.toTransaction())
+        val receivedFrom =
+            when (message.source) {
+                MessageSource.REST -> null
+                MessageSource.WEBSOCKET -> message.publicUri
+            }
+        add(transaction.toTransaction(receivedFrom))
     }
 
     @EventListener

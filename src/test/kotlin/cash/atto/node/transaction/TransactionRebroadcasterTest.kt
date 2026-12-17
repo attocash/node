@@ -1,152 +1,138 @@
 package cash.atto.node.transaction
 
-import cash.atto.commons.AttoAlgorithm
 import cash.atto.commons.AttoAmount
-import cash.atto.commons.AttoHash
-import cash.atto.commons.AttoNetwork
-import cash.atto.commons.AttoPublicKey
 import cash.atto.commons.AttoReceiveBlock
-import cash.atto.commons.AttoSignature
-import cash.atto.commons.AttoTransaction
-import cash.atto.commons.AttoWork
-import cash.atto.commons.toAtto
-import cash.atto.commons.toAttoHeight
-import cash.atto.commons.toAttoVersion
+import cash.atto.commons.toJavaInstant
 import cash.atto.node.account.Account
 import cash.atto.node.network.BroadcastNetworkMessage
+import cash.atto.node.network.BroadcastStrategy
 import cash.atto.node.network.InboundNetworkMessage
 import cash.atto.node.network.MessageSource
 import cash.atto.node.network.NetworkMessagePublisher
 import cash.atto.protocol.AttoTransactionPush
+import cash.atto.protocol.localTransaction
+import io.mockk.every
 import io.mockk.mockk
-import io.mockk.verify
-import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.Timeout
 import java.net.InetSocketAddress
 import java.net.URI
-import java.time.Instant
-import kotlin.random.Random
 
 internal class TransactionRebroadcasterTest {
-    private val messagePublisher = mockk<NetworkMessagePublisher>(relaxed = true)
-    private val rebroadcaster = TransactionRebroadcaster(messagePublisher)
+    private val published = mutableListOf<BroadcastNetworkMessage<*>>()
+    private val publisher = mockk<NetworkMessagePublisher>()
+    private val rebroadcaster = TransactionRebroadcaster(publisher)
+    private val transaction = localTransaction()
+    private val peer = URI("ws://peer:8080")
+    private val other = URI("ws://other:8080")
 
-    @Test
-    @Timeout(2)
-    fun `should rebroadcast with exclusions when seen before validated`() {
-        runBlocking {
-            // given
-            val transaction = createAttoTransaction()
-            val publicUri = URI("ws://node1:8080")
-            val inboundMessage =
-                InboundNetworkMessage(
-                    source = MessageSource.WEBSOCKET,
-                    publicUri = publicUri,
-                    socketAddress = InetSocketAddress("127.0.0.1", 8080),
-                    payload = AttoTransactionPush(transaction),
-                )
-
-            // when - normal order: seen first, then validated
-            rebroadcaster.process(inboundMessage)
-            rebroadcaster.process(createTransactionValidated(transaction))
-            rebroadcaster.dequeue()
-
-            // then
-            val captured = mutableListOf<BroadcastNetworkMessage<*>>()
-            verify { messagePublisher.publish(capture(captured)) }
-            assertEquals(1, captured.size)
-            assertEquals(setOf(publicUri), captured[0].exceptions)
-        }
+    init {
+        every { publisher.publish(capture(published)) } returns Unit
     }
 
     @Test
-    @Timeout(2)
-    fun `should rebroadcast without exclusions when validated before seen`() {
-        runBlocking {
-            // given
-            val transaction = createAttoTransaction()
+    fun `HTTP admission broadcasts to everyone immediately and only once even if a peer also sent the transaction`() {
+        // Given
+        rebroadcaster.process(inbound(peer))
 
-            // when - out of order: validated before seen
-            rebroadcaster.process(createTransactionValidated(transaction))
-            rebroadcaster.dequeue()
+        // When
+        rebroadcaster.process(validated(receivedFrom = null))
 
-            // then - should still broadcast, just without exclusions
-            val captured = mutableListOf<BroadcastNetworkMessage<*>>()
-            verify { messagePublisher.publish(capture(captured)) }
-            assertEquals(1, captured.size)
-            assertTrue(captured[0].exceptions.isEmpty())
-        }
+        // Then
+        val message = published.single()
+        assertEquals(BroadcastStrategy.EVERYONE, message.strategy)
+        assertTrue(message.exceptions.isEmpty())
+        assertEquals(AttoTransactionPush(transaction), message.payload)
+        rebroadcaster.dequeue()
+        assertEquals(1, published.size)
     }
 
     @Test
-    @Timeout(2)
-    fun `should immediately broadcast REST transactions on validation`() {
-        runBlocking {
-            // given
-            val transaction = createAttoTransaction()
-            val publicUri = URI("ws://rest-node:8080")
-            val inboundMessage =
-                InboundNetworkMessage(
-                    source = MessageSource.REST,
-                    publicUri = publicUri,
-                    socketAddress = InetSocketAddress("127.0.0.1", 8080),
-                    payload = AttoTransactionPush(transaction),
-                )
+    fun `peer admission excludes the original sender even when validation runs before sender tracking`() {
+        // Given
+        val event = validated(receivedFrom = peer)
 
-            // when
-            rebroadcaster.process(inboundMessage)
-            rebroadcaster.process(createTransactionValidated(transaction))
-            rebroadcaster.dequeue()
+        // When
+        rebroadcaster.process(event)
+        assertTrue(published.isEmpty())
+        rebroadcaster.dequeue()
 
-            // then - two broadcasts: one immediate (REST) + one queued
-            val captured = mutableListOf<BroadcastNetworkMessage<*>>()
-            verify(exactly = 2) { messagePublisher.publish(capture(captured)) }
-            // First is the immediate REST broadcast (no exclusions)
-            assertTrue(captured[0].exceptions.isEmpty())
-            // Second is the queued broadcast (holder was dropped by REST path, so created on the fly without exclusions)
-            assertTrue(captured[1].exceptions.isEmpty())
-        }
+        // Then
+        val message = published.single()
+        assertEquals(BroadcastStrategy.VOTERS_AND_SAMPLE, message.strategy)
+        assertEquals(setOf(peer), message.exceptions)
+        assertEquals(AttoTransactionPush(transaction), message.payload)
     }
 
-    private fun createAttoTransaction(): AttoTransaction {
-        val block =
-            AttoReceiveBlock(
-                network = AttoNetwork.LOCAL,
-                version = 0U.toAttoVersion(),
-                algorithm = AttoAlgorithm.V1,
-                publicKey = AttoPublicKey(Random.nextBytes(ByteArray(32))),
-                height = 2U.toAttoHeight(),
-                balance = AttoAmount(100u),
-                timestamp = Instant.now().toAtto(),
-                previous = AttoHash(Random.nextBytes(ByteArray(32))),
-                sendHashAlgorithm = AttoAlgorithm.V1,
-                sendHash = AttoHash(ByteArray(32)),
+    @Test
+    fun `peer relay excludes all senders observed through dequeue and ignores duplicate REST submissions`() {
+        // Given
+        rebroadcaster.process(inbound(peer))
+        rebroadcaster.process(inbound(URI("ws://local:8080")).copy(source = MessageSource.REST))
+        rebroadcaster.process(validated(receivedFrom = peer))
+
+        // When
+        rebroadcaster.process(inbound(other))
+        rebroadcaster.process(inbound(other))
+        rebroadcaster.dequeue()
+        rebroadcaster.dequeue()
+
+        // Then
+        val message = published.single()
+        assertEquals(BroadcastStrategy.VOTERS_AND_SAMPLE, message.strategy)
+        assertEquals(setOf(peer, other), message.exceptions)
+    }
+
+    @Test
+    fun `delayed recoverable rejection preserves the senders of a validated retry`() {
+        // Given
+        val firstAttempt = transaction.toTransaction(peer)
+        val retry = validated(receivedFrom = peer)
+        val rejection =
+            TransactionRejected(
+                TransactionRejectionReason.RECEIVABLE_NOT_FOUND,
+                "The receivable was missing on the first attempt",
+                retry.account,
+                firstAttempt,
             )
-        return AttoTransaction(
-            block = block,
-            signature = AttoSignature(Random.nextBytes(ByteArray(64))),
-            work = AttoWork(Random.nextBytes(ByteArray(8))),
-        )
+        val third = URI("ws://third:8080")
+        rebroadcaster.process(inbound(peer))
+        rebroadcaster.process(inbound(other))
+        rebroadcaster.process(inbound(third))
+
+        // When
+        rebroadcaster.process(retry)
+        rebroadcaster.process(rejection)
+        rebroadcaster.dequeue()
+
+        // Then
+        assertEquals(setOf(peer, other, third), published.single().exceptions)
     }
 
-    private fun createTransactionValidated(attoTransaction: AttoTransaction): TransactionValidated {
-        val transaction = attoTransaction.toTransaction()
+    private fun inbound(uri: URI) =
+        InboundNetworkMessage(
+            MessageSource.WEBSOCKET,
+            uri,
+            InetSocketAddress("127.0.0.1", 8080),
+            AttoTransactionPush(transaction),
+        )
+
+    private fun validated(receivedFrom: URI?): TransactionValidated {
+        val block = transaction.block as AttoReceiveBlock
         val account =
             Account(
-                publicKey = transaction.publicKey,
-                network = AttoNetwork.LOCAL,
-                version = 0U.toAttoVersion(),
-                algorithm = AttoAlgorithm.V1,
-                height = 2L,
-                balance = AttoAmount(100u),
-                lastTransactionTimestamp = Instant.now(),
-                lastTransactionHash = transaction.hash,
-                representativeAlgorithm = AttoAlgorithm.V1,
-                representativePublicKey = AttoPublicKey(Random.nextBytes(ByteArray(32))),
+                publicKey = block.publicKey,
+                network = block.network,
+                version = block.version,
+                algorithm = block.algorithm,
+                height = 1,
+                balance = block.balance - AttoAmount(1UL),
+                lastTransactionTimestamp = block.timestamp.toJavaInstant().minusSeconds(1),
+                lastTransactionHash = block.previous,
+                representativeAlgorithm = block.algorithm,
+                representativePublicKey = block.publicKey,
             )
-        return TransactionValidated(account = account, transaction = transaction)
+        return TransactionValidated(account, transaction.toTransaction(receivedFrom))
     }
 }

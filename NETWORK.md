@@ -133,8 +133,15 @@ Transport closure is idempotent. Neither shutdown path disposes Spring's HTTP re
 
 - `send(publicUri, message)` serializes and sends to the current session, returning if the URI is absent. Failure removes
   that session conditionally.
-- `DirectNetworkMessage` listeners send to one URI. `BroadcastNetworkMessage` selects all connected peers matching its
-  `EVERYONE` or `VOTERS` strategy and optional URI exceptions.
+- `DirectNetworkMessage` listeners send to one URI. [BroadcastNetworkMessage.recipients][network-messages] excludes
+  the supplied URIs before selecting connected peers. `EVERYONE` reaches all remaining peers and `VOTERS` selects
+  those with the voting feature.
+- [Validated peer transactions](TRANSACTION-PROCESSING.md#live-transaction-confirmation) use `VOTERS_AND_SAMPLE`.
+  After excluding known senders, the node targets every voter and samples distinct non-voters uniformly at random.
+  Up to two non-voters are always included. With more, the node selects `ceil(ln(n))` of them, capped by the
+  number available, where `n` counts all eligible peers including voters.
+  For example, with 10 voters and 50 other peers, the relay targets all 10 voters and five other peers.
+  HTTP submissions use `EVERYONE`.
 - `NodeBanned` disconnects active connections using the banned IP address.
 - Every ten seconds, `keepAlive()` broadcasts `AttoKeepAlive` with a random connected neighbour URI, if one is available.
   Recipients refresh their connection lifetime and may discover that neighbour.
@@ -184,6 +191,7 @@ transport, feature, traffic-accounting or metrics listener to finish.
 [remote-signer]: src/main/kotlin/cash/atto/node/signature/NettyRemoteSigner.kt
 [signer-transport]: src/main/kotlin/cash/atto/node/signature/RemoteSignerHttpTransport.kt
 [connections]: src/main/kotlin/cash/atto/node/network/NodeConnectionManager.kt
+[network-messages]: src/main/kotlin/cash/atto/node/network/NetworkMessage.kt
 [connected-peers]: src/main/kotlin/cash/atto/node/network/ConnectedPeers.kt
 [guardian]: src/main/kotlin/cash/atto/node/network/guardian/Guardian.kt
 [callback]: src/main/kotlin/cash/atto/node/network/HandshakeCallback.kt
