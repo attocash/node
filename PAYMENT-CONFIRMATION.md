@@ -25,7 +25,7 @@ so it can check her proposal without replaying her first 48 blocks.
 | Network, block format and owner's [Ed25519 signature][signature] over the block hash | Changing Bob's address, the amount or the signed timestamp invalidates the signature. |
 | Height 49 and the [exact previous hash][previous] `A48` | Height 50 leaves a gap. A block at 49 built on another history fails the hash check. |
 | A positive amount and `15 + 10 = 25` | A Send that pays Bob while leaving Alice with 25 ATTO fails, even if Alice signs it. |
-| Increasing timestamp, supported version and valid proof of work | A block cannot move the account's clock backwards or skip the work required for its timestamp. |
+| Increasing timestamp, supported version and valid proof of work | A block must be later than its predecessor and meet the work requirement for its timestamp. |
 
 Now suppose Alice also signs a Send of 20 ATTO to Carol leaving 5 ATTO, again at 49 after `A48`.
 **Each proposal passes on its own.** Together they would spend 30 ATTO from a balance of 25.
@@ -43,10 +43,13 @@ fail before voting, regardless of how much support they have.
 
 ### How Atto counts votes and reaches quorum
 
-**Quorum** is the minimum weight a candidate needs. At startup and hourly, the node [calculates the
-threshold][weight] from representatives whose votes it has observed in the last 14 days. The [defaults][settings]
-use 65% of this online weight with a floor of 10 billion ATTO. In the smallest units, called raw, the exact rule
-is `max(10 billion ATTO expressed in raw, 65 × floor(online raw / 100))`.
+**Quorum** is the minimum weight a candidate needs. At startup and then hourly, the node [calculates
+the threshold][weight] from the weight of representatives it has seen vote in the last 14 days.
+It starts with [votes stored in its database][weight-query] and tracks newly validated votes in memory.
+
+The [default threshold][settings] is 65% of that online weight, with a floor of 10 billion ATTO.
+A node with no stored vote history starts at the floor. In the smallest units, called raw, the exact
+rule is `max(10 billion ATTO expressed in raw, 65 × floor(online raw / 100))`.
 
 With 18 billion ATTO online, a candidate needs 11.7 billion. With 12 billion online, 65% would be 7.8 billion,
 so the floor applies. If only 9 billion can respond, even unanimous support falls short. A representative
@@ -160,11 +163,15 @@ without ordering every payment globally. Their result leaves open how Atto resol
 
 ### What confirmation speed measures
 
-The [Atto metrics page](https://atto.cash/metrics#confirmation-speed) reports the time from node receipt
-(`received_at`) to the [timestamp MySQL assigns on insert][schema] (`persisted_at`). The commit and the
-reply to the wallet can come later. The [collector](https://atto.cash/docs/whitepaper/technical#what-determines-payment-latency)
-combines two node databases. A Send stored by both can contribute twice. A dropped submission that never
-reaches storage contributes no completed interval.
+The [Atto metrics page](https://atto.cash/metrics#confirmation-speed) measures the interval between
+`received_at` and `persisted_at` in the [transaction table][schema]. For a live payment, the clock
+starts when the node receives it. During catch-up, the node [reloads a staged transaction][reload]
+with a [fresh receipt time][received-at]. The interval can then omit time spent waiting for missing blocks.
+
+MySQL sets `persisted_at` on insert. The commit and the wallet's reply can come later. The
+[collector](https://atto.cash/docs/whitepaper/technical#what-determines-payment-latency) combines two
+node databases. A Send stored by both can contribute twice. A submission that never reaches storage
+contributes no completed interval.
 
 A customer's wait also includes preparing the payment, contacting a node and getting the reply. Bob's receipt
 is another transaction. Nodes share CPU, bandwidth and database capacity. A full queue can drop a submission,
@@ -270,9 +277,9 @@ show that two merchants accepted conflicting payments on the live network.
 
 **Normal broadcast routing alone cannot guarantee that a historical node counts only final votes.**
 The [live vote check][push] verifies the signed vote. The [quorum test][tally] counts eligible weight
-and has no separate final-vote requirement for historical nodes. Two other operations explicitly check
-the vote type. Historical nodes [retain only final votes from a winning tally][record] for later use,
-and the [vote stream for an advertised head][stream] requires final votes during catch-up.
+and has no separate final-vote requirement for historical nodes. Other paths explicitly require final
+votes. For example, historical nodes [retain only final votes from a winning tally][record] for later
+use, and the [vote stream for an advertised head][stream] requires final votes during catch-up.
 
 ### Why a timestamp cannot freeze voting weight
 
@@ -315,46 +322,50 @@ the node what is missing. The hashes tell it which history fits. There are three
 
 ## How a wallet or AI agent verifies a payment
 
-A merchant should be able to answer two questions independently. Did the node confirm this payment?
-Has the merchant already fulfilled the order for it?
+**Alice's wallet needs to avoid paying twice.**
 
-- **Save the order and signed transaction hash before publishing.** The [publication API][publication]
-  waits up to 40 seconds for local confirmation. Compare the returned hash with the one submitted.
-- **Check the confirmed Send.** Verify the network, destination, amount and connection to the order.
-  The [publication reply][publication] contains the transaction. It does not include the votes the node
-  counted. An application operating its own node can check the ledger and count votes itself. A signed
-  timestamp alone cannot demonstrate that a quote was still valid.
-- **Handle retries by hash.** If the reply is lost, query `GET /transactions/{hash}` on a historical
-  node and check the account history [before paying again](https://atto.cash/docs/whitepaper/technical#payment-failure-recovery).
-  A timeout can follow a successful commit. Record which Send fulfilled the order so a repeated notification
-  cannot trigger a second delivery.
-- **Track the receipt separately.** Bob's wallet still needs to confirm an Open or Receive before it can
-  spend the incoming funds. The merchant can choose when to deliver based on what it has independently verified.
+1. Save the order and the signed Send's block hash before publishing. The [publication API][publication]
+   waits up to 40 seconds for local confirmation. A successful response contains the transaction without
+   a separate `hash` field. Compute the hash from the returned block and [compare it with the saved hash][match].
+2. After a timeout, lost reply, HTTP 429 or HTTP 503, check `GET /transactions/{hash}` on a historical
+   node and inspect Alice's [account history](https://atto.cash/docs/whitepaper/technical#payment-failure-recovery)
+   before creating another payment. Another node may already have confirmed the Send.
+3. To retry the same signed transaction, use `POST /transactions?deduplicate=true`. The node can reuse
+   a pending or confirmed result for that hash. A new Send with a different hash is a separate payment.
 
-For implementation details, follow the [transaction processing map][flow], read the
-[Node API](https://atto.cash/api/node) or use the [node setup guide](https://atto.cash/docs/integration/node).
+**Bob's store needs to avoid delivering twice.**
+
+1. Check the confirmed Send's network, destination, amount and connection to the order. The publication
+   reply contains no votes. Bob can verify confirmation through his own node. The signed timestamp alone
+   cannot establish that a quote was still valid.
+2. Record which Send fulfilled the order so a repeated notification cannot trigger a second delivery.
+   Bob can verify the Send while the funds are still receivable. His wallet must confirm an Open or
+   Receive before it can spend them.
+
+The code links cite Atto Node v1.40 and Commons 8.0.0. For details, follow the
+[transaction processing map][flow], read the [Node API](https://atto.cash/api/node) or use the [node setup guide](https://atto.cash/docs/integration/node).
 The [protocol comparison](https://atto.cash/docs/integration/node/protocol-comparison) covers benchmark results and research on voting and epochs.
 
 [transaction]: https://github.com/attocash/commons/blob/979b0103a6c8b554848be5fbd271fc88037e7df7/commons-core/src/commonMain/kotlin/cash/atto/commons/AttoTransaction.kt#L21-L31
 [validators]: https://github.com/attocash/node/tree/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/validation/validator
-[validation]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/validation/TransactionValidationManager.kt#L30-L50
+[validation]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/validation/TransactionValidationManager.kt#L30-L51
 [accounts]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/account/AccountRepository.kt
 [receivables]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/receivable/ReceivableRepository.kt#L81-L159
 [weight-query]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/vote/weight/WeightRepository.kt#L11-L32
 [signature]: https://github.com/attocash/commons/blob/979b0103a6c8b554848be5fbd271fc88037e7df7/commons-core/src/commonMain/kotlin/cash/atto/commons/AttoTransaction.kt#L73-L99
-[previous]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/validation/validator/PreviousValidator.kt#L17-L31
+[previous]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/validation/validator/PreviousValidator.kt#L17-L32
 [election]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/election/Election.kt
 [weight]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/vote/weight/VoteWeighter.kt
 [settings]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/resources/application.yaml
 [vote]: https://github.com/attocash/commons/blob/979b0103a6c8b554848be5fbd271fc88037e7df7/commons-core/src/commonMain/kotlin/cash/atto/commons/AttoVote.kt
-[save]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/account/AccountService.kt#L160-L193
+[save]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/account/AccountService.kt#L160-L195
 [schema]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/resources/db/migration/V1__init.sql#L41-L56
 [voter]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/election/ElectionVoter.kt
-[roles]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/NodeConfiguration.kt#L31-L53
+[roles]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/NodeConfiguration.kt#L31-L56
 [routing]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/network/NetworkMessage.kt#L43-L64
-[relay]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/vote/VoteRebroadcaster.kt#L96-L122
+[relay]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/vote/VoteRebroadcaster.kt#L96-L125
 [push]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/protocol/AttoVotePush.kt#L13-L20
-[live-weight]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/vote/prioritization/VotePrioritizer.kt#L170-L185
+[live-weight]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/vote/prioritization/VotePrioritizer.kt#L179-L185
 [tally]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/election/Election.kt#L359-L420
 [record]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/election/FinalVoteRecorder.kt#L13-L25
 [receive]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/validation/validator/ReceiveValidator.kt
@@ -383,4 +394,7 @@ The [protocol comparison](https://atto.cash/docs/integration/node/protocol-compa
 [ordered]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/bootstrap/unchecked/UncheckedTransactionRepository.kt#L15-L27
 [bootstrap]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/bootstrap/unchecked/UncheckedTransactionProcessor.kt
 [publication]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/TransactionPublicationController.kt
+[match]: https://github.com/attocash/commons/blob/979b0103a6c8b554848be5fbd271fc88037e7df7/commons-node/src/commonMain/kotlin/cash/atto/commons/node/AttoNodeOperations.kt#L85-L92
+[reload]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/convertion/UncheckedTransactionConverter.kt#L44-L50
+[received-at]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/src/main/kotlin/cash/atto/node/transaction/Transaction.kt#L23-L36
 [flow]: https://github.com/attocash/node/blob/471c73c9eeef911a2d43beaa4c776dd58affae47/TRANSACTION-PROCESSING.md
