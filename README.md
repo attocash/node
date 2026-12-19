@@ -183,12 +183,19 @@ that set. Slow database reads or clients apply backpressure, and disconnecting c
 
 ## How consensus works (high level)
 
+See [How Atto nodes confirm payments](PAYMENT-CONFIRMATION.md) for a worked example of competing spends,
+the checks that protect each account, and how signed timestamps let nodes apply scheduled work rules.
+The [protocol comparison](https://atto.cash/docs/integration/node/protocol-comparison) covers benchmarks,
+voting rules and epoch research.
+
 Atto’s consensus in this codebase is vote-driven:
 
 - Nodes observe competing transactions for the same `(account publicKey, height)`.
 - A node that is configured as a **voter** and has enough **voting weight** produces signed votes.
-- Votes are gossiped across the network; once cumulative weight passes a configurable threshold, the network considers
-  consensus reached.
+- Voters send provisional votes to voting peers. After committing a winner, they broadcast final votes to
+  all peers. A historical-only node normally sees just the final votes. A voter can also serve history.
+- Each node counts votes using its local delegation weights. When the leader's eligible support reaches the
+  node's quorum, the node queues the winner for storage.
 
 Key parts in this repo:
 
