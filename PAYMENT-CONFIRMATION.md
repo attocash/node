@@ -177,6 +177,61 @@ A customer's wait also includes preparing the payment, contacting a node and get
 is another transaction. Nodes share CPU, bandwidth and database capacity. A full queue can drop a submission,
 and slow or unavailable representatives can delay a decision even on an idle server.
 
+<details>
+<summary>Measure seven days on one historical node (MySQL 8)</summary>
+
+Run this in a separate read-only session on a snapshot taken after the week ends. The query can
+scan the transaction table and sort a large sample. Set the start to a UTC time after the node
+finished syncing. Each day begins at that same UTC time. A row received exactly at a boundary
+counts toward the new day. The query excludes rows where `persisted_at` precedes `received_at`.
+
+```sql
+SET SESSION time_zone = '+00:00';
+SET @start_utc = '2026-12-01 08:00:00.000';
+
+WITH RECURSIVE buckets (day_no) AS (
+  SELECT 0
+  UNION ALL
+  SELECT day_no + 1 FROM buckets WHERE day_no < 7
+), observations AS (
+  SELECT 1 + TIMESTAMPDIFF(DAY, @start_utc, received_at) AS day_no,
+         TIMESTAMPDIFF(MICROSECOND, received_at, persisted_at) / 1000.0 AS ms
+  FROM `transaction`
+  WHERE received_at >= @start_utc
+    AND received_at < DATE_ADD(@start_utc, INTERVAL 7 DAY)
+    AND persisted_at >= received_at
+), samples AS (
+  SELECT day_no, ms FROM observations
+  UNION ALL
+  SELECT 0, ms FROM observations
+), ranked AS (
+  SELECT day_no, ms,
+         ROW_NUMBER() OVER (PARTITION BY day_no ORDER BY ms) AS pos,
+         COUNT(*) OVER (PARTITION BY day_no) AS n
+  FROM samples
+)
+SELECT IF(b.day_no = 0, 'week', CONCAT('day ', b.day_no)) AS sample_window,
+       COUNT(r.ms) AS sample_count,
+       AVG(r.ms) AS mean_ms,
+       MAX(CASE WHEN r.pos = CEIL(r.n * 0.50) THEN r.ms END) AS p50_ms,
+       MAX(CASE WHEN r.pos = CEIL(r.n * 0.95) THEN r.ms END) AS p95_ms,
+       MAX(CASE WHEN r.pos = CEIL(r.n * 0.99) THEN r.ms END) AS p99_ms
+FROM buckets AS b
+LEFT JOIN ranked AS r ON r.day_no = b.day_no
+GROUP BY b.day_no
+ORDER BY b.day_no = 0, b.day_no;
+```
+
+Bucket 0 pools all observations for the week. The query uses nearest-rank percentiles. For p95,
+it takes the value at rank `CEIL(0.95 × sample_count)` in ascending order. If day 1 has nineteen
+10 ms observations, day 2 has one 1,000 ms observation and the rest of the week is empty, the
+weekly p95 is the 19th value, **10 ms**. Averaging the two daily p95s would give 505 ms.
+
+Days without samples still appear with a count of 0 and `NULL` timings. Check node logs for gaps
+before comparing weeks. A row count alone cannot establish uptime.
+
+</details>
+
 ## How signed timestamps define time-based epochs <!-- #timestamp-epochs -->
 
 An Atto block carries an [owner-signed timestamp][signed-time] in [milliseconds][millis]. For a confirmed
